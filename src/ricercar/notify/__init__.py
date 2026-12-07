@@ -259,13 +259,17 @@ class Notifier:
             log.debug("Notifications are off — not sending {!r}", title)
             return False
 
-        delivered = await asyncio.to_thread(
-            self._client.notify,
-            body,
-            title,
-            notify_type,
-            body_format=apprise.NotifyFormat.MARKDOWN,
-        )
+        try:
+            delivered = await asyncio.to_thread(
+                self._client.notify,
+                body,
+                title,
+                notify_type,
+                body_format=apprise.NotifyFormat.MARKDOWN,
+            )
+        except RuntimeError as exc:
+            log.warning("Could not send notification {!r} during shutdown: {}", title, exc)
+            return False
         if delivered:
             log.info("Notified {} target(s): {}", self.targets, title)
         else:

@@ -458,29 +458,40 @@ def test_cloudflare_waits_for_clearance_or_times_out(
         assert any("Waiting for Cloudflare" in message for message in log_messages)
 
 
-@pytest.mark.parametrize("failure", ["recovers", "timeout", "other"])
+@pytest.mark.parametrize("failure", ["recovers", "timeout", "net-aborted", "http-520", "other"])
 def test_navigation_retries_only_timeouts(failure: str) -> None:
     from playwright.async_api import Error as PlaywrightError
     from playwright.async_api import TimeoutError as PlaywrightTimeout
     from tenacity import wait_none
 
+    from ricercar.sources.base import SiteUnderMaintenanceError
+
     page = Mock()
     response = object()
+    bad_520 = SimpleNamespace(status=520)
     page.goto = AsyncMock(
         side_effect=(
             [PlaywrightTimeout("slow"), PlaywrightTimeout("slow"), response]
             if failure == "recovers"
             else PlaywrightTimeout("slow")
             if failure == "timeout"
+            else [PlaywrightError("Page.goto: net::ERR_ABORTED"), response]
+            if failure == "net-aborted"
+            else [bad_520, bad_520, bad_520]
+            if failure == "http-520"
             else PlaywrightError("bad URL")
         )
     )
     sleep = AsyncMock()
     navigate = navigation.goto.retry_with(wait=wait_none(), sleep=sleep)
-    if failure == "recovers":
+    if failure in ("recovers", "net-aborted"):
         assert asyncio.run(navigate(page, "https://tracker.example")) is response
+    elif failure == "http-520":
+        with pytest.raises(SiteUnderMaintenanceError, match="HTTP 520"):
+            asyncio.run(navigate(page, "https://tracker.example"))
     else:
         with pytest.raises(PlaywrightError):
             asyncio.run(navigate(page, "https://tracker.example"))
-    assert page.goto.await_count == (1 if failure == "other" else 3)
-    assert sleep.await_count == (0 if failure == "other" else 2)
+    expected_calls = {"recovers": 3, "timeout": 3, "net-aborted": 2, "http-520": 3, "other": 1}
+    assert page.goto.await_count == expected_calls[failure]
+    assert sleep.await_count == expected_calls[failure] - 1

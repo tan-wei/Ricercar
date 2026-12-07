@@ -56,8 +56,33 @@ MAINTENANCE_MARKERS = (
     "профилактические работы",
     "сайт временно недоступен",
     "технические работы",
+    "502 bad gateway",
+    "503 service",
+    "504 gateway",
+    "520: web server",
+    "521: web server",
+    "522: connection timed out",
+    "523: origin is unreachable",
+    "524: a timeout occurred",
+    "web server is returning an unknown error",
+    "web server is down",
+    "origin is unreachable",
+    "bad gateway",
+    "gateway time-out",
+    "gateway timeout",
 )
-"""Text suggesting the tracker is undergoing maintenance (EN + RU)."""
+"""Text suggesting the tracker is undergoing maintenance or returning a 5xx gateway error."""
+
+TOPIC_UNAVAILABLE_MARKERS = (
+    "тема не найдена",
+    "запрошенной темы не существует",
+    "торрент не зарегистрирован",
+    "раздел не найден",
+    "форум не найден",
+    "вы не можете скачивать",
+    "превысили суточный лимит",
+)
+"""Tracker messages indicating a topic or torrent cannot be downloaded right now."""
 
 _TRACKER_SHELL_SELECTOR = "#page_container, #logged-in-username"
 """Selectors present on normal rutracker forum pages."""
@@ -203,7 +228,11 @@ def _page_level(
 def _looks_like_topic(html: str) -> bool:
     """Whether the document carries the markers only a topic page has."""
     lowered = html.lower()
-    return "viewtopic" in lowered or "скачать .torrent" in lowered
+    return (
+        "viewtopic" in lowered
+        or "скачать .torrent" in lowered
+        or any(marker in lowered for marker in TOPIC_UNAVAILABLE_MARKERS)
+    )
 
 
 __all__ = [
@@ -211,6 +240,7 @@ __all__ = [
     "CHALLENGE_MARKERS",
     "CHALLENGE_TITLE_MARKERS",
     "MAINTENANCE_MARKERS",
+    "TOPIC_UNAVAILABLE_MARKERS",
     "diagnose",
     "diagnose_results",
     "diagnose_topic",

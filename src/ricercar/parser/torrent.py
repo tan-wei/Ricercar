@@ -43,9 +43,14 @@ def parse(data: bytes) -> TorrentMetadata:
     """
     try:
         decoded = bencode.bdecode(data)
-    except Exception as exc:
-        msg = "not a valid bencode file"
-        raise TorrentError(msg) from exc
+    except Exception:
+        try:
+            # Fall back to raw-bytes mode for BitTorrent v2 / hybrid torrents whose
+            # `piece layers` dictionary uses raw 32-byte SHA-256 hashes as keys.
+            decoded = bencode.Bencode(encoding=None).decode(data)
+        except Exception as exc:
+            msg = "not a valid bencode file"
+            raise TorrentError(msg) from exc
 
     if not isinstance(decoded, Mapping):
         msg = "the top level of a .torrent must be a dictionary"
@@ -76,8 +81,23 @@ def parse(data: bytes) -> TorrentMetadata:
 # ── Internals ─────────────────────────────────────────────────────────────
 
 
+def _file_tree_size(tree: Mapping[Any, Any]) -> tuple[int, int]:
+    """Walk a BitTorrent v2 ``info.file tree`` mapping, returning ``(total_bytes, file_count)``."""
+    total = 0
+    count = 0
+    for key, value in tree.items():
+        if key in ("", b"") and isinstance(value, Mapping):
+            total += int(_lookup(value, "length"))
+            count += 1
+        elif isinstance(value, Mapping):
+            sub_bytes, sub_count = _file_tree_size(value)
+            total += sub_bytes
+            count += sub_count
+    return total, count
+
+
 def _payload_size(info: Mapping[Any, Any]) -> tuple[int, int]:
-    """Return ``(total_bytes, file_count)`` for a multi- or single-file torrent."""
+    """Return ``(total_bytes, file_count)`` for a v1 or v2 multi- or single-file torrent."""
     files = _lookup(info, "files", default=None)
     if files:
         try:
@@ -86,6 +106,16 @@ def _payload_size(info: Mapping[Any, Any]) -> tuple[int, int]:
             msg = "malformed 'info.files' entry"
             raise TorrentError(msg) from exc
         return total, len(files)
+
+    file_tree = _lookup(info, "file tree", default=None)
+    if isinstance(file_tree, Mapping):
+        try:
+            total, count = _file_tree_size(file_tree)
+        except (TorrentError, TypeError, ValueError) as exc:
+            msg = "malformed 'info.file tree' entry"
+            raise TorrentError(msg) from exc
+        if count > 0:
+            return total, count
 
     try:
         return int(_lookup(info, "length")), 1

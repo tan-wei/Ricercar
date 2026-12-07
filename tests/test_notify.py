@@ -457,3 +457,16 @@ def test_finish_notification_names_categories_in_all_task_sections(
     assert "Unknown in category 999" in sent["body"]
     assert "in category 794" not in sent["body"]
     assert "A preliminary check failed." in sent["body"]
+
+
+def test_send_returns_false_when_executor_is_shutting_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    notifier = Notifier(["mailto://user:pass@example.com"])
+
+    async def broken_to_thread(*_args: object, **_kwargs: object) -> bool:
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr("ricercar.notify.asyncio.to_thread", broken_to_thread)
+
+    assert asyncio.run(notifier.send("title", "body")) is False

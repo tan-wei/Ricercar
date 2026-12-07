@@ -17,6 +17,7 @@ from ricercar.sources.base import (
     SelectorsBrokenError,
     SessionExpiredError,
     SiteUnderMaintenanceError,
+    TorrentUnavailableError,
 )
 from ricercar.sources.rutracker import RutrackerSource, parse_results, uploaders
 from ricercar.sources.rutracker import session as session_module
@@ -30,6 +31,7 @@ from ricercar.sources.rutracker.search import (
 )
 from ricercar.sources.rutracker.selectors import DEFAULT_SELECTORS, Selectors, load_selectors
 from ricercar.sources.rutracker.session import LoginOutcome, login_page_state
+from ricercar.sources.rutracker.topic import download as download_torrent
 from ricercar.sources.rutracker.topic import open_topic, parse_topic
 
 RESULTS_URL = "https://rutracker.org/forum/tracker.php?search_id=abc&nm=Bach"
@@ -597,6 +599,7 @@ def test_ensure_login_auto_signs_in_after_cloudflare_clears_during_manual_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     page = MagicMock()
+    page.content = AsyncMock(return_value=CHALLENGE_HTML)
     page.evaluate = AsyncMock(side_effect=[True, False])
     logged_in = AsyncMock(return_value=False)
     automatic = AsyncMock(return_value=LoginOutcome.SIGNED_IN)
@@ -786,3 +789,101 @@ def test_open_topic_treats_a_challenge_or_login_page_as_an_expired_session(html:
 
     with pytest.raises(SessionExpiredError):
         asyncio.run(open_topic(page, TOPIC_URL))
+
+
+def test_520_gateway_error_page_is_recognised_as_maintenance() -> None:
+    html = (
+        "<html><head><title>rutracker.org | 520: Web server is returning an unknown error</title>"
+        "</head><body><h1>Web server is returning an unknown error</h1></body></html>"
+    )
+
+    assert any("under maintenance" in issue for issue in diagnose_results(html))
+    with pytest.raises(SiteUnderMaintenanceError):
+        _raise_if_unusable(html, DEFAULT_SELECTORS)
+
+
+def test_deleted_topic_message_is_treated_as_unavailable_not_broken_selectors() -> None:
+    html = (
+        '<html><body><div id="page_container">'
+        '<a id="logged-in-username">tester</a>'
+        "<p>Тема не найдена</p>"
+        "</div></body></html>"
+    )
+
+    assert diagnose_topic(html) == ()
+    assert parse_topic(html, TOPIC_URL).downloadable is False
+
+
+@pytest.mark.parametrize(
+    ("html", "expected_exc"),
+    [
+        (
+            "<html><head><title>rutracker.org | 520: Web server is returning an unknown error"
+            "</title></head><body>520: Web server is returning an unknown error</body></html>",
+            SiteUnderMaintenanceError,
+        ),
+        (CHALLENGE_HTML, SessionExpiredError),
+        (LOGIN_HTML, SessionExpiredError),
+        (
+            '<html><body><div id="page_container">'
+            "<p>Вы не можете скачивать</p></div></body></html>",
+            TorrentUnavailableError,
+        ),
+    ],
+)
+def test_download_detects_error_navigation_immediately_without_waiting_timeout(
+    tmp_path: Path,
+    html: str,
+    expected_exc: type[Exception],
+) -> None:
+    listeners: dict[str, list[Any]] = {}
+    page = MagicMock()
+    page.url = "https://rutracker.org/forum/dl.php?t=5386285"
+    page.content = AsyncMock(return_value=html)
+    page.evaluate = AsyncMock(return_value="clear")
+
+    def on(event: str, callback: Any) -> None:
+        listeners.setdefault(event, []).append(callback)
+
+    def remove_listener(event: str, callback: Any) -> None:
+        if event in listeners and callback in listeners[event]:
+            listeners[event].remove(callback)
+
+    page.on.side_effect = on
+    page.remove_listener.side_effect = remove_listener
+
+    link = MagicMock()
+    link.count = AsyncMock(return_value=1)
+
+    async def click(**kwargs: Any) -> None:
+        assert kwargs.get("no_wait_after") is True
+        for cb in list(listeners.get("domcontentloaded", [])):
+            cb(page)
+
+    link.click = AsyncMock(side_effect=click)
+    page.locator.return_value.first = link
+
+    with pytest.raises(expected_exc):
+        asyncio.run(download_torrent(page, tmp_path))
+
+
+def test_ensure_logged_in_raises_maintenance_instead_of_manual_wait_on_520(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = MagicMock()
+    page.content = AsyncMock(
+        return_value=(
+            "<html><head><title>rutracker.org | 520: Web server is returning an unknown error"
+            "</title></head><body>520: Web server is returning an unknown error</body></html>"
+        )
+    )
+    manual = AsyncMock()
+    monkeypatch.setattr(session_module, "goto", AsyncMock())
+    monkeypatch.setattr(session_module, "wait_for_cloudflare", AsyncMock(return_value=True))
+    monkeypatch.setattr(session_module, "is_logged_in", AsyncMock(return_value=False))
+    monkeypatch.setattr(session_module, "wait_for_manual_login", manual)
+
+    with pytest.raises(SiteUnderMaintenanceError):
+        asyncio.run(session_module.ensure_logged_in(page, "tester", "secret", timeout=5))
+
+    manual.assert_not_awaited()

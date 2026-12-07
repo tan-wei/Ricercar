@@ -78,6 +78,9 @@ would only produce more copies of the same evidence.
 MIN_SEARCH_PAGE_TIMEOUT = 300.0
 """Minimum seconds to wait for one search page, including its initial form submission."""
 
+MIN_DOWNLOAD_TIMEOUT = 180.0
+"""Minimum seconds to wait for one torrent fetch attempt before treating CDP as hung."""
+
 LISTED_STALE = 9999
 """How many dead-looking tasks the end-of-run warning names before it says "… and N more".
 
@@ -528,6 +531,15 @@ class Runner:
             outcome.failure_details.append(
                 "Login failed: no usable session. Complete Cloudflare verification and "
                 "sign in in the attached browser, then retry."
+            )
+            log.error("{}: {}", source.name, exc)
+        except SiteUnderMaintenanceError as exc:
+            outcome.failures += 1
+            outcome.aborted = True
+            outcome.skipped = "tracker unavailable (maintenance or 5xx error)"
+            outcome.failure_details.append(
+                f"Tracker returned maintenance or gateway error during setup ({exc}). "
+                "The next scheduled run will try again."
             )
             log.error("{}: {}", source.name, exc)
         except (PlaywrightError, OSError) as exc:
@@ -1076,6 +1088,7 @@ class Runner:
 
         try:
             while True:
+                active_page = results_page
                 try:
                     finished, new_hits = await call(
                         f"browse: {describe_task(task)}", browse, policies=self.policies
@@ -1084,13 +1097,14 @@ class Runner:
                         return False, []
                     if not new_hits:
                         return True, []
+                    active_page = topic_page
                     return await download_all(new_hits)
                 except SessionExpiredError as exc:
                     if logged_in_again:
                         raise
                     logged_in_again = True
                     log.warning("{}: {} — logging in again", source.name, exc)
-                    await self.recorder.capture(results_page, "session-expired", note=str(exc))
+                    await self.recorder.capture(active_page, "session-expired", note=str(exc))
                     await call(
                         f"{source.name} login",
                         lambda: source.ensure_logged_in(results_page),
@@ -1160,10 +1174,24 @@ class Runner:
             log.warning("Not stored: {}", detail)
             report_activity("Download attempt finished without storage")
 
+        download_timeout = max(
+            MIN_DOWNLOAD_TIMEOUT,
+            (2 * self.cfg.browser.navigation_timeout + 60_000 + CF_WAIT_TIMEOUT) / 1000,
+        )
+
+        async def _fetch_with_deadline() -> tuple[Any, Path]:
+            try:
+                async with asyncio.timeout(download_timeout):
+                    return await source.fetch_torrent(topic_page, hit, self.cfg.download_dir)
+            except TimeoutError as exc:
+                raise PlaywrightTimeout(
+                    f"Torrent fetch for {hit.topic_id} exceeded {download_timeout:.0f}s"
+                ) from exc
+
         try:
             info, path = await call(
                 f"torrent {hit.topic_id}",
-                lambda: source.fetch_torrent(topic_page, hit, self.cfg.download_dir),
+                _fetch_with_deadline,
                 policies=self.policies,
             )
         except TorrentUnavailableError as exc:
@@ -1172,6 +1200,10 @@ class Runner:
         except SelectorsBrokenError as exc:
             not_stored(f"Page structure was not recognized: {'; '.join(exc.issues)}")
             await self.recorder.capture(topic_page, "topic-page", issues=exc.issues, note=hit.url)
+            return None
+        except SiteUnderMaintenanceError as exc:
+            not_stored(f"Tracker error/maintenance on download after retries: {exc}")
+            await self.recorder.capture(topic_page, "maintenance", note=f"{hit.url}: {exc}")
             return None
         except PlaywrightTimeout as exc:
             not_stored(f"Download timed out after retries: {exc}")

@@ -35,6 +35,20 @@ async def fetch_categories(
     await page.wait_for_selector(selectors.category_list, state="attached", timeout=15_000)
 
     categories: dict[int, str] = {}
+    eval_all = getattr(page, "eval_on_selector_all", None)
+    if callable(eval_all):
+        pairs = await eval_all(
+            selectors.category_list,
+            "els => els.map(el => [el.getAttribute('value'), (el.textContent || '').trim()])",
+        )
+        for value, name in pairs:
+            if value and str(value).isdigit():
+                vid = int(value)
+                cleaned = str(name or "").strip()
+                if vid > 0 and cleaned:
+                    categories[vid] = cleaned
+        return categories
+
     options = await page.query_selector_all(selectors.category_list)
     for option in options:
         value = await option.get_attribute("value")

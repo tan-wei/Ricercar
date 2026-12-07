@@ -33,8 +33,8 @@ from ricercar.browser.navigation import (
 )
 from ricercar.log import get_logger
 from ricercar.notify.progress import report_activity
-from ricercar.sources.base import SessionExpiredError
-from ricercar.sources.rutracker.diagnose import is_cloudflare_challenge
+from ricercar.sources.base import SessionExpiredError, SiteUnderMaintenanceError
+from ricercar.sources.rutracker.diagnose import is_cloudflare_challenge, is_maintenance_page
 from ricercar.sources.rutracker.selectors import DEFAULT_SELECTORS, Selectors
 
 
@@ -99,7 +99,13 @@ async def log_in(
     await goto(page, selectors.login_url)
     await wait_for_cloudflare(page)
 
-    state = login_page_state(await page.content(), selectors)
+    html = await page.content()
+    marker = is_maintenance_page(html, selectors=selectors)
+    if marker is not None:
+        msg = f"the login page returned an error/maintenance page ({marker!r})"
+        raise SiteUnderMaintenanceError(msg)
+
+    state = login_page_state(html, selectors)
     if state != "form":
         if state == "other" and await is_logged_in(page, username, selectors):
             log.info("Already signed in as '{}' after navigating to login page", username)
@@ -206,6 +212,20 @@ async def ensure_logged_in(
         log.info("Reusing the browser's signed-in session for '{}'", username)
         report_activity("Signed-in session ready")
         return
+
+    # Do not mistake a 5xx / maintenance page for an expired session — let the caller's
+    # retry policy back off and retry instead of prompting a human to log in on a 520 page.
+    content_fn = getattr(page, "content", None)
+    if callable(content_fn):
+        try:
+            home_html = await content_fn()
+        except PlaywrightError:
+            home_html = ""
+        if home_html:
+            marker = is_maintenance_page(home_html, selectors=selectors)
+            if marker is not None:
+                msg = f"the tracker returned an error/maintenance page ({marker!r}) during login"
+                raise SiteUnderMaintenanceError(msg)
 
     auto_login_tried = False
     if username and password:

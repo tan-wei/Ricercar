@@ -142,3 +142,28 @@ def test_a_missing_piece_length_is_reported() -> None:
     meta = parse(_torrent({"name": "no-piece-length", "length": 25, "pieces": PIECES}))
 
     assert any("piece length" in issue for issue in meta.issues)
+
+
+def test_a_bittorrent_v2_torrent_with_binary_piece_layers_keys_parses() -> None:
+    payload = bencode.Bencode(encoding=None).encode(
+        {
+            b"announce": b"http://tracker.example/announce",
+            b"comment": b"https://rutracker.org/forum/viewtopic.php?t=6164568",
+            b"info": {
+                b"name": b"v2-book.pdf",
+                b"meta version": 2,
+                b"piece length": 16384,
+                b"file tree": {
+                    b"v2-book.pdf": {b"": {b"length": 4096, b"pieces root": b"\x9a" * 32}}
+                },
+            },
+            b"piece layers": {b"\x80\x9a" + b"\x00" * 30: b"\x01" * 32},
+        }
+    )
+
+    meta = parse(payload)
+
+    assert meta.name == "v2-book.pdf"
+    assert meta.size == 4096
+    assert meta.file_count == 1
+    assert meta.url == "https://rutracker.org/forum/viewtopic.php?t=6164568"
