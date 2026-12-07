@@ -11,7 +11,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 from playwright.async_api import Page
 
-from ricercar.browser.navigation import goto
+from ricercar.browser.navigation import goto, wait_for_cloudflare
 from ricercar.log import get_logger
 from ricercar.models import TopicInfo
 from ricercar.sources.base import (
@@ -53,6 +53,7 @@ async def open_topic(
             session problem explains it (a layout the selectors no longer match).
     """
     await goto(page, url)
+    await wait_for_cloudflare(page)
     html = await page.content()
     issues = diagnose_topic(html, selectors)
     if issues:

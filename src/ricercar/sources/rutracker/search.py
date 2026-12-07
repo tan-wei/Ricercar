@@ -19,7 +19,11 @@ from ricercar.browser.navigation import NAVIGATION_TIMEOUT, goto, wait_for_cloud
 from ricercar.log import get_logger
 from ricercar.models import SearchHit, SearchPage
 from ricercar.notify.progress import report_activity
-from ricercar.sources.base import SelectorsBrokenError, SiteUnderMaintenanceError
+from ricercar.sources.base import (
+    SelectorsBrokenError,
+    SessionExpiredError,
+    SiteUnderMaintenanceError,
+)
 from ricercar.sources.rutracker.diagnose import diagnose
 from ricercar.sources.rutracker.selectors import DEFAULT_SELECTORS, Selectors
 
@@ -181,6 +185,8 @@ def _raise_if_unusable(html: str, selectors: Selectors) -> None:
         # Maintenance issues are transient — retry with exponential back-off.
         if any("maintenance" in issue for issue in issues):
             raise SiteUnderMaintenanceError("; ".join(issues))
+        if any("challenge" in issue.lower() or "login form" in issue.lower() for issue in issues):
+            raise SessionExpiredError("; ".join(issues))
         raise SelectorsBrokenError(issues)
 
 
@@ -238,6 +244,8 @@ async def iter_result_pages(
             return
         log.info("Next page: {}", url)
         await goto(page, url)
+        report_activity(f"Checking Cloudflare on search page {page_index + 1}")
+        await wait_for_cloudflare(page)
         report_activity(f"Reading search page {page_index + 1} response")
         _raise_if_unusable(await page.content(), selectors)
         report_activity(f"Waiting for search page {page_index + 1} results")
@@ -262,11 +270,17 @@ async def apply_author_filter(
     await page.fill(selectors.author_filter_field, author)
     # The filter form POSTs and reloads the results, so wait for that navigation:
     # `wait_for_results` cannot help here, since the page in front of us already
-    # satisfies it.
+    # satisfies it. Pass `no_wait_after=True` so `page.click()` does not block on a
+    # full `load` event under the shorter `action_timeout` while `expect_navigation`
+    # waits for `domcontentloaded` under `navigation_timeout`.
     report_activity("Clicking author filter submit")
     async with page.expect_navigation(wait_until="domcontentloaded"):
-        await page.click(selectors.author_filter_submit)
+        await page.click(selectors.author_filter_submit, no_wait_after=True)
         report_activity("Waiting for author filter navigation")
+    report_activity("Checking Cloudflare after author filter")
+    await wait_for_cloudflare(page)
+    report_activity("Reading filtered search response")
+    _raise_if_unusable(await page.content(), selectors)
     report_activity("Waiting for filtered results")
     await wait_for_results(page, selectors)
     log.debug("Author filter returned results")

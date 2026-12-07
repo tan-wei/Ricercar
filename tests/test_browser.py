@@ -426,7 +426,7 @@ def test_manual_login_polling_waits_reminds_and_times_out(
     assert any("Still waiting for a login" in message for message in log_messages)
 
 
-@pytest.mark.parametrize("state", ["clear", "clears", "blocked", "unreadable"])
+@pytest.mark.parametrize("state", ["clear", "clears", "navigating", "blocked", "unreadable"])
 def test_cloudflare_waits_for_clearance_or_times_out(
     polling_clock: Any,
     state: str,
@@ -435,17 +435,24 @@ def test_cloudflare_waits_for_clearance_or_times_out(
     from playwright.async_api import Error as PlaywrightError
 
     page = Mock()
-    text = AsyncMock(return_value="Just a moment")
+    page.wait_for_load_state = AsyncMock()
+    evaluate = AsyncMock(return_value="challenge")
     if state == "clear":
-        text.return_value = "Search results"
+        evaluate.return_value = "clear"
     elif state == "clears":
-        text.side_effect = ["CHECKING YOUR BROWSER", "Search results"]
+        evaluate.side_effect = ["challenge", "clear", "clear"]
+    elif state == "navigating":
+        evaluate.side_effect = [
+            PlaywrightError("Execution context was destroyed, most likely because of a navigation"),
+            "clear",
+        ]
     elif state == "unreadable":
-        text.side_effect = PlaywrightError("navigation in progress")
-    page.locator.return_value.inner_text = text
+        evaluate.side_effect = PlaywrightError("Target page, context or browser has been closed")
+    page.evaluate = evaluate
     assert asyncio.run(navigation.wait_for_cloudflare(page, timeout=6_000)) is (state != "blocked")
     assert (
-        len(polling_clock.sleeps) == {"clear": 0, "clears": 1, "blocked": 6, "unreadable": 0}[state]
+        len(polling_clock.sleeps)
+        == {"clear": 0, "clears": 1, "navigating": 1, "blocked": 6, "unreadable": 0}[state]
     )
     if state == "blocked":
         assert any("Waiting for Cloudflare" in message for message in log_messages)

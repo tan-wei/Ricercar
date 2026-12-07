@@ -160,16 +160,20 @@ def test_author_filter_reports_each_blocking_step() -> None:
     page = MagicMock()
     page.fill = AsyncMock()
     page.click = AsyncMock()
+    page.evaluate = AsyncMock(return_value=False)
     page.wait_for_function = AsyncMock()
-    page.content = AsyncMock(return_value="<html><body></body></html>")
+    page.content = AsyncMock(return_value=_results_html(1, 1))
 
     with patch("ricercar.sources.rutracker.search.report_activity") as activity:
         asyncio.run(apply_author_filter(page, "Bach"))
 
+    page.click.assert_awaited_once_with(DEFAULT_SELECTORS.author_filter_submit, no_wait_after=True)
     assert [call.args[0] for call in activity.call_args_list] == [
         "Filling author filter",
         "Clicking author filter submit",
         "Waiting for author filter navigation",
+        "Checking Cloudflare after author filter",
+        "Reading filtered search response",
         "Waiting for filtered results",
         "Reading filtered result uploaders",
     ]
@@ -291,6 +295,37 @@ def test_a_maintenance_page_is_not_mistaken_for_a_challenge_first() -> None:
     assert any("Cloudflare" in issue for issue in issues)
 
 
+def test_russian_maintenance_page_is_recognised() -> None:
+    html = (
+        "<html><head><title>RuTracker.org</title></head><body><main>"
+        '<div class="msg-main">'
+        "Форум временно отключен на профилактические работы до 04:45 MSK"
+        "</div>"
+        "</main></body></html>"
+    )
+
+    issues = diagnose_results(html)
+
+    assert any("under maintenance" in issue for issue in issues)
+    with pytest.raises(SiteUnderMaintenanceError):
+        _raise_if_unusable(html, DEFAULT_SELECTORS)
+
+
+def test_normal_topic_mentioning_just_a_moment_or_maintenance_is_not_misclassified() -> None:
+    html = (
+        "<html><head><title>Album - Just a Moment :: RuTracker.org</title></head>"
+        '<body><div id="page_container">'
+        '<a id="logged-in-username">tester</a>'
+        "<p>01. Just a Moment (Knapp) - 4:28</p>"
+        "<p>Guitar amps care and maintenance guide</p>"
+        '<a class="dl-link" href="dl.php?t=5750815">Скачать .torrent</a>'
+        "</div></body></html>"
+    )
+
+    assert diagnose_topic(html) == ()
+    assert login_page_state(html) == "other"
+
+
 # ── The login page ────────────────────────────────────────────────────────
 
 
@@ -374,6 +409,7 @@ def login_controls(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Any, Any,
     page = MagicMock()
     page.content = AsyncMock(return_value=login_page(LOGIN_FIELDS))
     page.title = AsyncMock(return_value="Sign in")
+    page.evaluate = AsyncMock(return_value=False)
     page.wait_for_load_state = AsyncMock()
     page.wait_for_timeout = AsyncMock()
     username, password, submit, marker = (MagicMock() for _ in range(4))
@@ -427,9 +463,23 @@ def test_automatic_login_does_not_fill_challenge_captcha_or_unrelated_pages(
     html: str,
     expected: LoginOutcome,
 ) -> None:
-    page, username, password, _, _ = login_controls
+    page, username, password, _, marker = login_controls
+    marker.count.return_value = 0
     page.content.return_value = html
     assert asyncio.run(session_module.log_in(page, "tester", "test-password")) is expected
+    username.first.fill.assert_not_awaited()
+    password.first.fill.assert_not_awaited()
+
+
+def test_automatic_login_recognises_existing_session_after_cloudflare_clears(
+    login_controls: tuple[Any, Any, Any, Any, Any],
+) -> None:
+    page, username, password, _, _ = login_controls
+    page.content.return_value = PLAIN_HTML
+    assert (
+        asyncio.run(session_module.log_in(page, "tester", "test-password"))
+        is LoginOutcome.SIGNED_IN
+    )
     username.first.fill.assert_not_awaited()
     password.first.fill.assert_not_awaited()
 
@@ -541,6 +591,28 @@ def test_ensure_login_orders_navigation_clearance_and_session_recovery(
             automatic.assert_not_awaited()
     if mode == "cloudflare":
         assert any("Cloudflare challenge did not clear" in message for message in log_messages)
+
+
+def test_ensure_login_auto_signs_in_after_cloudflare_clears_during_manual_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = MagicMock()
+    page.evaluate = AsyncMock(side_effect=[True, False])
+    logged_in = AsyncMock(return_value=False)
+    automatic = AsyncMock(return_value=LoginOutcome.SIGNED_IN)
+
+    async def fake_manual(_page: Any, check: Any, **_kwargs: Any) -> bool:
+        assert await check(_page) is False
+        return bool(await check(_page))
+
+    monkeypatch.setattr(session_module, "goto", AsyncMock())
+    monkeypatch.setattr(session_module, "wait_for_cloudflare", AsyncMock(return_value=False))
+    monkeypatch.setattr(session_module, "is_logged_in", logged_in)
+    monkeypatch.setattr(session_module, "log_in", automatic)
+    monkeypatch.setattr(session_module, "wait_for_manual_login", fake_manual)
+
+    asyncio.run(session_module.ensure_logged_in(page, "tester", "test-password", timeout=10))
+    automatic.assert_awaited_once()
 
 
 def test_ensure_login_propagates_navigation_failure_without_attempting_credentials(
@@ -665,6 +737,12 @@ def test_raise_if_unusable_maintenance_error() -> None:
 def test_raise_if_unusable_clean_page_raises_nothing(search_html: str) -> None:
     """A healthy results page does not raise at all."""
     assert _raise_if_unusable(search_html, DEFAULT_SELECTORS) is None
+
+
+@pytest.mark.parametrize("html", [CHALLENGE_HTML, LOGIN_HTML])
+def test_raise_if_unusable_treats_challenge_or_login_as_session_expired(html: str) -> None:
+    with pytest.raises(SessionExpiredError):
+        _raise_if_unusable(html, DEFAULT_SELECTORS)
 
 
 # ── open_topic maintenance detection ──────────────────────────────────────

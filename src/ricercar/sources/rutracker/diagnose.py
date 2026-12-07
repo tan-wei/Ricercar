@@ -23,17 +23,98 @@ CHALLENGE_MARKERS = (
     "cf-chl-",
     "checking your browser",
     "attention required",
+    "正在进行安全验证",
+    "verify you are human",
+    "verifying you are human",
 )
-"""Text that only appears on an interstitial rather than on a forum page."""
+"""Fallback text markers for Cloudflare interstitials lacking full scripts."""
+
+CHALLENGE_HTML_MARKERS = (
+    "/cdn-cgi/challenge-platform/",
+    "challenges.cloudflare.com/turnstile",
+    "_cf_chl_opt",
+    "cf-chl-",
+    "cf-turnstile-response",
+    "challenge-error-text",
+)
+"""Language-independent structural markers that only appear on Cloudflare challenges."""
+
+CHALLENGE_TITLE_MARKERS = (
+    "just a moment",
+    "attention required",
+    "请稍候",
+    "один момент",
+)
+"""Localized Cloudflare interstitial ``<title>`` markers."""
 
 MAINTENANCE_MARKERS = (
-    "maintenance",
     "under maintenance",
     "temporarily unavailable",
     "the site is currently unavailable",
     "site is under maintenance",
+    "форум временно отключен",
+    "профилактические работы",
+    "сайт временно недоступен",
+    "технические работы",
 )
-"""Text suggesting the tracker is undergoing maintenance."""
+"""Text suggesting the tracker is undergoing maintenance (EN + RU)."""
+
+_TRACKER_SHELL_SELECTOR = "#page_container, #logged-in-username"
+"""Selectors present on normal rutracker forum pages."""
+
+
+def is_cloudflare_challenge(html: str, soup: BeautifulSoup | None = None) -> bool:
+    """Whether *html* is a Cloudflare challenge interstitial rather than the tracker.
+
+    Prefers structural markers so localized challenges (e.g. Chinese ``请稍候…``) are
+    caught while normal forum pages whose posts happen to mention ``"Just a Moment"``
+    are never misclassified.
+    """
+    parsed = soup if soup is not None else BeautifulSoup(html, "lxml")
+
+    # Real forum pages carry the site shell — user content or referrer parameters on a
+    # loaded forum page must never be misclassified as a Cloudflare interstitial.
+    if parsed.select_one(_TRACKER_SHELL_SELECTOR) is not None:
+        return False
+
+    lowered = html.lower()
+    if any(marker in lowered for marker in CHALLENGE_HTML_MARKERS):
+        return True
+
+    if parsed.select_one(
+        'input[name="cf-turnstile-response"], [id^="cf-chl-widget-"], '
+        "#challenge-error-text, #challenge-running, #challenge-stage"
+    ):
+        return True
+
+    title = parsed.title.get_text(" ", strip=True).lower() if parsed.title else ""
+    if any(marker in title for marker in CHALLENGE_TITLE_MARKERS):
+        return True
+
+    text = parsed.get_text(" ", strip=True).lower()
+    return any(marker in text for marker in CHALLENGE_MARKERS)
+
+
+def is_maintenance_page(
+    html: str,
+    soup: BeautifulSoup | None = None,
+    selectors: Selectors = DEFAULT_SELECTORS,
+) -> str | None:
+    """Return the matched maintenance marker if *html* is a maintenance page."""
+    parsed = soup if soup is not None else BeautifulSoup(html, "lxml")
+    # A full forum page with real results or a torrent download link is live, even if
+    # a post body happens to mention a maintenance phrase.
+    if parsed.select_one(_TRACKER_SHELL_SELECTOR) is not None and (
+        parsed.select_one(selectors.download_link) is not None
+        or re.search(selectors.results_count, parsed.get_text(" ", strip=True)) is not None
+    ):
+        return None
+
+    text = parsed.get_text(" ", strip=True).lower()
+    for marker in MAINTENANCE_MARKERS:
+        if marker in text:
+            return marker
+    return None
 
 
 def diagnose_results(html: str, selectors: Selectors = DEFAULT_SELECTORS) -> tuple[str, ...]:
@@ -97,25 +178,21 @@ def _page_level(
     selectors: Selectors = DEFAULT_SELECTORS,
 ) -> tuple[str, ...]:
     """Problems that make the page unusable whatever it was supposed to be."""
-    text = soup.get_text(" ", strip=True).lower()
     issues: list[str] = []
 
-    for marker in CHALLENGE_MARKERS:
-        if marker in text or marker in html.lower():
-            issues.append(
-                "the page is a Cloudflare challenge, not the tracker — solve it in your "
-                "browser, then retry"
-            )
-            break
+    if is_cloudflare_challenge(html, soup):
+        issues.append(
+            "the page is a Cloudflare challenge, not the tracker — solve it in your "
+            "browser, then retry"
+        )
 
     if not issues:
-        for marker in MAINTENANCE_MARKERS:
-            if marker in text:
-                issues.append(
-                    f"the tracker appears to be under maintenance (text contains "
-                    f"{marker!r}) — will retry with a longer back-off"
-                )
-                break
+        marker = is_maintenance_page(html, soup, selectors)
+        if marker is not None:
+            issues.append(
+                f"the tracker appears to be under maintenance (text contains "
+                f"{marker!r}) — will retry with a longer back-off"
+            )
 
     if soup.select_one(selectors.login_username) is not None:
         issues.append("the page is the login form, so the session is gone")
@@ -130,9 +207,13 @@ def _looks_like_topic(html: str) -> bool:
 
 
 __all__ = [
+    "CHALLENGE_HTML_MARKERS",
     "CHALLENGE_MARKERS",
+    "CHALLENGE_TITLE_MARKERS",
     "MAINTENANCE_MARKERS",
     "diagnose",
     "diagnose_results",
     "diagnose_topic",
+    "is_cloudflare_challenge",
+    "is_maintenance_page",
 ]

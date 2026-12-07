@@ -31,8 +31,8 @@ async def fetch_categories(
     # 但如果 clearance 过期了需要等手动处理。
     await wait_for_cloudflare(page)
 
-    # Wait for the category dropdown to be present.
-    await page.wait_for_selector(selectors.category_list, timeout=15_000)
+    # Wait for the category dropdown options to be attached to the DOM.
+    await page.wait_for_selector(selectors.category_list, state="attached", timeout=15_000)
 
     categories: dict[int, str] = {}
     options = await page.query_selector_all(selectors.category_list)

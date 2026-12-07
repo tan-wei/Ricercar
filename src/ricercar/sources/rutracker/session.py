@@ -22,13 +22,19 @@ import enum
 from bs4 import BeautifulSoup
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Page
+from playwright.async_api import TimeoutError as PlaywrightTimeout
 
 from ricercar.browser import MANUAL_LOGIN_TIMEOUT, wait_for_manual_login
-from ricercar.browser.navigation import CF_WAIT_TIMEOUT, goto, wait_for_cloudflare
+from ricercar.browser.navigation import (
+    CF_WAIT_TIMEOUT,
+    _is_challenge_page,
+    goto,
+    wait_for_cloudflare,
+)
 from ricercar.log import get_logger
 from ricercar.notify.progress import report_activity
 from ricercar.sources.base import SessionExpiredError
-from ricercar.sources.rutracker.diagnose import CHALLENGE_MARKERS
+from ricercar.sources.rutracker.diagnose import is_cloudflare_challenge
 from ricercar.sources.rutracker.selectors import DEFAULT_SELECTORS, Selectors
 
 
@@ -49,9 +55,8 @@ def login_page_state(html: str, selectors: Selectors = DEFAULT_SELECTORS) -> str
     out — so a saved page is enough to check this without a browser.
     """
     soup = BeautifulSoup(html, "lxml")
-    text = soup.get_text(" ", strip=True).lower()
 
-    if any(marker in text or marker in html.lower() for marker in CHALLENGE_MARKERS):
+    if is_cloudflare_challenge(html, soup):
         return "challenge"
     if soup.select_one(selectors.login_username) is None:
         return "other"
@@ -92,8 +97,13 @@ async def log_in(
     log = get_logger()
 
     await goto(page, selectors.login_url)
+    await wait_for_cloudflare(page)
+
     state = login_page_state(await page.content(), selectors)
     if state != "form":
+        if state == "other" and await is_logged_in(page, username, selectors):
+            log.info("Already signed in as '{}' after navigating to login page", username)
+            return LoginOutcome.SIGNED_IN
         log.warning("Not signing in automatically: {}", state)
         if state == "challenge":
             return LoginOutcome.BLOCKED
@@ -114,18 +124,27 @@ async def log_in(
         await user_field.first.fill(username)
         await pass_field.first.fill(password)
         # Enter, rather than a click: that is the submit path a person takes, JavaScript
-        # and all.
-        await pass_field.first.press("Enter")
-        await page.wait_for_load_state("domcontentloaded")
-        await page.wait_for_timeout(1_000)
+        # and all. Use a short navigation wait so a fast POST settles cleanly, while a
+        # form where Enter does nothing falls through to clicking the submit button.
+        try:
+            async with page.expect_navigation(wait_until="domcontentloaded", timeout=5_000):
+                await pass_field.first.press("Enter")
+        except PlaywrightTimeout:
+            await page.wait_for_load_state("domcontentloaded")
+            await page.wait_for_timeout(1_000)
+        await wait_for_cloudflare(page)
 
         if login_page_state(await page.content(), selectors) == "form":
             # Still on the form, so Enter submitted nothing — use the button instead.
             submit = form.locator(selectors.login_submit)
             if await submit.count():
-                await submit.first.click()
-                await page.wait_for_load_state("domcontentloaded")
-                await page.wait_for_timeout(1_000)
+                try:
+                    async with page.expect_navigation(wait_until="domcontentloaded"):
+                        await submit.first.click(no_wait_after=True)
+                except PlaywrightTimeout:
+                    await page.wait_for_load_state("domcontentloaded")
+                    await page.wait_for_timeout(1_000)
+                await wait_for_cloudflare(page)
     except PlaywrightError as exc:
         log.warning("The login form could not be filled: {}", exc)
         return LoginOutcome.REFUSED
@@ -175,7 +194,8 @@ async def ensure_logged_in(
 
     # Cloudflare 快速检查（1–5 s），有 cf_clearance 的浏览器通常会自动通过。
     # 等待它完成后再判断页面状态。
-    if not await wait_for_cloudflare(page):
+    cf_cleared = await wait_for_cloudflare(page)
+    if not cf_cleared:
         log.warning(
             "Cloudflare challenge did not clear after {}ms — the browser may need "
             "manual interaction to complete it",
@@ -187,18 +207,34 @@ async def ensure_logged_in(
         report_activity("Signed-in session ready")
         return
 
+    auto_login_tried = False
     if username and password:
-        report_activity("Signing in automatically")
-        outcome = await log_in(page, username, password, selectors=selectors)
-        if outcome is LoginOutcome.SIGNED_IN:
-            report_activity("Signed-in session ready")
-            return
-        log.warning("Signing in automatically did not work: {}", outcome.value)
+        if cf_cleared:
+            report_activity("Signing in automatically")
+            outcome = await log_in(page, username, password, selectors=selectors)
+            if outcome is LoginOutcome.SIGNED_IN:
+                report_activity("Signed-in session ready")
+                return
+            auto_login_tried = outcome is not LoginOutcome.BLOCKED
+            log.warning("Signing in automatically did not work: {}", outcome.value)
     else:
         log.warning(
             "No session, and no credentials to sign in with — set `login.username` and "
             "`login.password` in config/config.local.yml to have that done for you."
         )
+
+    async def _check_or_auto_login(current: Page) -> bool:
+        nonlocal auto_login_tried
+        if await is_logged_in(current, username, selectors):
+            return True
+        if not auto_login_tried and username and password and not await _is_challenge_page(current):
+            auto_login_tried = True
+            log.info("Cloudflare verification cleared — attempting automatic sign-in")
+            outcome = await log_in(current, username, password, selectors=selectors)
+            if outcome is LoginOutcome.SIGNED_IN:
+                return True
+            log.warning("Automatic sign-in after verification did not work: {}", outcome.value)
+        return False
 
     log.warning("Waiting up to {}s for a login in the attached browser…", int(timeout))
     report_activity(
@@ -209,7 +245,7 @@ async def ensure_logged_in(
     )
     if await wait_for_manual_login(
         page,
-        lambda current: is_logged_in(current, username, selectors),
+        _check_or_auto_login,
         timeout=timeout,
     ):
         log.info("Session for '{}' is live", username)

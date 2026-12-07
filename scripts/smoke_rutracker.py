@@ -129,7 +129,8 @@ async def _scrape(
         pages = progress.add_task(f"Searching {args.query!r}", total=args.pages)
         description = sections.get(search.category, "?")
         try:
-            async for hits in source.search(results_page, search, max_pages=args.pages):
+            async for page_results in source.search(results_page, search, max_pages=args.pages):
+                hits = page_results.hits
                 progress.advance(pages)
                 for index, hit in enumerate(hits[:5], start=1):
                     log.info(
