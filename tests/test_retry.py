@@ -14,14 +14,16 @@ from ricercar.retry import Policies, call
 from ricercar.sources.base import SelectorsBrokenError, SiteUnderMaintenanceError
 
 
-def _policies(*, attempts: int = 3) -> Policies:
+def _policies(*, attempts: int = 3, maintenance_attempts: int | None = None) -> Policies:
     return Policies.from_config(
         RetryConfig(
             max_attempts=attempts,
             base_delay=1.0,
             max_delay=10.0,
             backoff_factor=2.0,
-            maintenance_max_delay=3600.0,
+            maintenance_attempts=attempts if maintenance_attempts is None else maintenance_attempts,
+            maintenance_base_delay=5.0,
+            maintenance_max_delay=300.0,
         )
     )
 
@@ -41,6 +43,7 @@ def test_the_policy_comes_from_the_exception_that_was_raised() -> None:
 
     assert policies.for_exception(PlaywrightTimeout("slow")).name == "timeout"
     assert policies.for_exception(PlaywrightError("flaky")).name == "transient"
+    assert policies.for_exception(PlaywrightError("Target page has been closed")) is None
     assert policies.for_exception(SiteUnderMaintenanceError()).name == "maintenance"
     assert policies.for_exception(SelectorsBrokenError(["no rows"])) is None
     assert policies.for_exception(ValueError("a bug of our own")) is None
@@ -57,16 +60,16 @@ def test_maintenance_is_checked_before_timeout() -> None:
 def test_the_maintenance_policy_has_its_own_max_delay() -> None:
     policies = _policies()
 
-    assert policies.maintenance.max_delay == 3600.0
-    assert policies.maintenance.base_delay == 1.0
-    # First retry: 1.0 * 2^0 = 1.0, capped at 3600.0
-    assert policies.maintenance.delay_before_retry(1) == 1.0
-    # Second retry: 1.0 * 2^1 = 2.0
-    assert policies.maintenance.delay_before_retry(2) == 2.0
-    # High attempt: 1.0 * 2^11 = 2048, still under 3600.0
-    assert policies.maintenance.delay_before_retry(12) == 2048.0
+    assert policies.maintenance.max_delay == 300.0
+    assert policies.maintenance.base_delay == 5.0
+    # First retry: 5.0 * 2^0 = 5.0
+    assert policies.maintenance.delay_before_retry(1) == 5.0
+    # Second retry: 5.0 * 2^1 = 10.0
+    assert policies.maintenance.delay_before_retry(2) == 10.0
+    # Fifth retry: 5.0 * 2^4 = 80.0, still under 300.0
+    assert policies.maintenance.delay_before_retry(5) == 80.0
     # Capped at maintenance_max_delay
-    assert policies.maintenance.delay_before_retry(13) == 3600.0
+    assert policies.maintenance.delay_before_retry(10) == 300.0
 
 
 def test_a_timeout_is_given_more_room_than_a_hiccup() -> None:
@@ -100,8 +103,8 @@ def test_call_retries_until_the_operation_succeeds(monkeypatch: pytest.MonkeyPat
     assert recorded == [2.0, 4.0]
     activity.assert_any_call(
         "Retry backoff: search Bach",
-        wait_seconds=2,
-        issue="search Bach: TimeoutError; retrying in 2.0s (2/3).",
+        wait_seconds=2.0,
+        issue=None,
     )
     activity.assert_any_call("Retrying: search Bach")
 
@@ -164,8 +167,44 @@ def test_maintenance_is_retried_with_longer_back_off() -> None:
         raise SiteUnderMaintenanceError("scheduled maintenance")
 
     with pytest.raises(SiteUnderMaintenanceError, match="scheduled maintenance"):
-        asyncio.run(call("search", operation, policies=_policies(attempts=3), sleep=fake_sleep))
+        asyncio.run(
+            call(
+                "search",
+                operation,
+                policies=_policies(attempts=3, maintenance_attempts=4),
+                sleep=fake_sleep,
+            )
+        )
 
-    assert calls == 3
-    # Maintenance back-off: base_delay=1.0, backoff_factor=2.0, max_delay=3600.0
-    assert recorded == [1.0, 2.0]
+    assert calls == 4
+    # Maintenance back-off: base_delay=5.0, backoff_factor=2.0, max_delay=300.0
+    assert recorded == [5.0, 10.0, 20.0]
+
+
+def test_long_retry_backoff_escalates_to_alert(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    activity = Mock()
+    monkeypatch.setattr("ricercar.retry.report_activity", activity)
+    recorded, fake_sleep = _sleeps()
+    policies = Policies.from_config(
+        RetryConfig(
+            max_attempts=3,
+            maintenance_attempts=2,
+            maintenance_base_delay=60.0,
+            maintenance_max_delay=300.0,
+        )
+    )
+
+    async def operation() -> None:
+        raise SiteUnderMaintenanceError("down")
+
+    with pytest.raises(SiteUnderMaintenanceError):
+        asyncio.run(call("search", operation, policies=policies, sleep=fake_sleep))
+
+    assert recorded == [60.0]
+    activity.assert_any_call(
+        "Retry backoff: search",
+        wait_seconds=60.0,
+        issue="search: SiteUnderMaintenanceError; backing off 60s (2/2).",
+    )

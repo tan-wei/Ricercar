@@ -254,10 +254,18 @@ class RetryConfig(BaseModel):
     backoff_factor: Annotated[float, Field(ge=1, le=10)] = 2.0
     """Multiplicative factor for exponential back-off."""
 
-    maintenance_max_delay: Annotated[float, Field(ge=0, le=86400)] = 3600.0
+    maintenance_attempts: Annotated[int, Field(ge=0, le=20)] = 4
+    """Number of attempts for maintenance, rate-limit, or 5xx gateway errors.
+    Defaults higher than :attr:`max_attempts` so transient Cloudflare 520–526 blips
+    (often 10–30 s) recover cleanly without skipping torrents."""
+
+    maintenance_base_delay: Annotated[float, Field(ge=0, le=3600)] = 5.0
+    """Seconds before the first retry on maintenance/5xx errors; doubled each attempt."""
+
+    maintenance_max_delay: Annotated[float, Field(ge=0, le=86400)] = 300.0
     """Ceiling for the exponential back-off when the site is under maintenance
     (seconds).  Separate from :attr:`max_delay` because a maintenance window may
-    last minutes, and a short timeout would exhaust the retries pointlessly."""
+    last minutes, while still capping individual waits so long runs never appear hung."""
 
 
 class LogConfig(BaseModel):

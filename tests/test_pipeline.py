@@ -36,6 +36,8 @@ from ricercar.pipeline import (
     RunOutcome,
     Shutdown,
     SourceOutcome,
+    _origin_from_key,
+    _task_from_key,
     describe_task,
     run_sources,
     wait_between_pages,
@@ -45,6 +47,14 @@ from ricercar.repository import TorrentRepository
 from ricercar.state import STATE_VERSION, task_key
 
 ExtraConfig = Callable[[str, str], Settings]
+
+
+def test_task_from_key_preserves_pipe_characters_in_author_and_text() -> None:
+    task = SearchTask(text="Bach | Suite", author="sp|Grunt", category=2308)
+    key = task_key(task)
+
+    assert _task_from_key(key) == task
+    assert _origin_from_key(key) == "text=Bach | Suite|author=sp|Grunt"
 
 
 class FakeSource:

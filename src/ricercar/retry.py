@@ -75,8 +75,8 @@ class Policies:
             ),
             maintenance=Policy(
                 name="maintenance",
-                attempts=cfg.max_attempts,
-                base_delay=cfg.base_delay,
+                attempts=0 if cfg.max_attempts == 0 else cfg.maintenance_attempts,
+                base_delay=cfg.maintenance_base_delay,
                 max_delay=cfg.maintenance_max_delay,
                 backoff=cfg.backoff_factor,
                 retry_on=(SiteUnderMaintenanceError,),
@@ -91,6 +91,8 @@ class Policies:
         session, an unavailable torrent, a page whose selectors no longer match —
         falls through to ``None`` and is reported rather than retried.
         """
+        if isinstance(exc, PlaywrightError) and "has been closed" in str(exc).lower():
+            return None
         for policy in (self.maintenance, self.timeout, self.transient):
             if isinstance(exc, policy.retry_on):
                 return policy
@@ -133,11 +135,19 @@ async def call[T](
                 attempt + 1,
                 policy.attempts,
             )
+            # Routine short retries that recover on their own should not trigger alert
+            # emails; only escalate to an alert when backing off for a prolonged outage
+            # (>= 60s). Permanent failures after retries are exhausted still alert via
+            # the pipeline's failure reporting.
             report_activity(
                 f"Retry backoff: {what}",
                 wait_seconds=delay,
-                issue=f"{what}: {type(exc).__name__}; retrying in {delay:.1f}s "
-                f"({attempt + 1}/{policy.attempts}).",
+                issue=(
+                    f"{what}: {type(exc).__name__}; backing off {delay:.0f}s "
+                    f"({attempt + 1}/{policy.attempts})."
+                )
+                if delay >= 60.0
+                else None,
             )
             await sleep(delay)
             report_activity(f"Retrying: {what}")

@@ -69,17 +69,25 @@ _TRANSIENT_NAV_ERROR_HINTS = (
     "net::err_aborted",
     "net::err_connection_reset",
     "net::err_connection_closed",
+    "net::err_connection_refused",
     "net::err_timed_out",
     "net::err_network_changed",
+    "net::err_internet_disconnected",
+    "net::err_name_not_resolved",
     "net::err_empty_response",
     "net::err_http2_protocol_error",
+    "net::err_quic_protocol_error",
+    "net::err_ssl_protocol_error",
+    "net::err_proxy_connection_failed",
     "net::err_socket_not_connected",
     "net::err_tunnel_connection_failed",
 )
 
 
-_TRANSIENT_HTTP_STATUSES = frozenset({500, 502, 504, 520, 521, 522, 523, 524})
-"""Server / Cloudflare origin error codes that are transient (never a CF challenge)."""
+_TRANSIENT_HTTP_STATUSES = frozenset(
+    {429, 500, 502, 504, 520, 521, 522, 523, 524, 525, 526, 527, 530}
+)
+"""Server, rate-limit, or Cloudflare origin error codes that are transient."""
 
 
 def _is_retryable_goto_error(exc: BaseException) -> bool:
@@ -110,7 +118,7 @@ _CF_CHALLENGE_JS = """({ structural, shell, titleMarkers, textMarkers }) => {
 @retry(
     retry=retry_if_exception(_is_retryable_goto_error),
     stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=1, max=8),
+    wait=wait_exponential(multiplier=2, min=2, max=16),
     reraise=True,
 )
 async def goto(page: Page, url: str) -> Response | None:

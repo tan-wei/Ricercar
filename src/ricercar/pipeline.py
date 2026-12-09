@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import math
 import random
+import re
 import signal
 import threading
 import time
@@ -161,15 +162,31 @@ class PlannedSearch:
         return task_key(self.task)
 
 
+_TASK_KEY_RE = re.compile(
+    r"^text=(?P<text>.*)\|author=(?P<author>.*)\|category=(?P<category>[^|]*)$",
+    re.DOTALL,
+)
+
+
 def _task_from_key(key: str) -> SearchTask:
     """Reverse :func:`task_key` — reconstruct a :class:`SearchTask` from its key.
 
     Key format: ``text=<text>|author=<author>|category=<category>`` where empty
-    fields mean the value was ``None``/``""``/``0``.
+    fields mean the value was ``None``/``""``/``0``. Handles ``|`` inside ``text``
+    or ``author`` (such as an uploader handle like ``sp|Grunt``) without truncating.
     """
+    match = _TASK_KEY_RE.match(key)
+    if match is not None:
+        text = match.group("text")
+        raw_author = match.group("author")
+        raw_category = match.group("category")
+        author: str | None = raw_author if raw_author else None
+        category: int | None = int(raw_category) if raw_category.isdigit() else None
+        return SearchTask(text=text, author=author, category=category)
+
     text = ""
-    author: str | None = None
-    category: int | None = None
+    author = None
+    category = None
     for part in key.split("|"):
         if part.startswith("text="):
             text = part.removeprefix("text=")
@@ -178,7 +195,7 @@ def _task_from_key(key: str) -> SearchTask:
             author = raw if raw else None
         elif part.startswith("category="):
             raw = part.removeprefix("category=")
-            category = int(raw) if raw else None
+            category = int(raw) if raw.isdigit() else None
     return SearchTask(text=text, author=author, category=category)
 
 
@@ -189,8 +206,7 @@ def _origin_from_key(key: str) -> str:
     unexpanded task key with an empty/default category.  Stripping the category
     part leaves the origin.
     """
-    parts = [p for p in key.split("|") if not p.startswith("category=")]
-    return "|".join(parts)
+    return re.sub(r"\|category=[^|]*$", "", key)
 
 
 def _describe_from_key(key: str) -> str:

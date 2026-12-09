@@ -194,6 +194,9 @@ retry:
   base_delay: 2.0
   max_delay: 60.0
   backoff_factor: 2.0
+  maintenance_attempts: 4
+  maintenance_base_delay: 5.0
+  maintenance_max_delay: 300.0
 
 log:
   level: DEBUG
