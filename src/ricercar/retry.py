@@ -26,6 +26,14 @@ from ricercar.log import get_logger
 from ricercar.notify.progress import report_activity
 from ricercar.sources.base import SiteUnderMaintenanceError
 
+ALERT_BACKOFF_THRESHOLD = 300.0
+"""Minimum single retry wait (seconds) before escalating an active backoff to an alert.
+
+Short and medium retries (including riding out RuTracker's routine 5–7 minute daily
+maintenance window via ``15 → 30 → 60 → 120 → 240 s`` back-off) recover silently on
+their own; only a prolonged outage that reaches the 5-minute ceiling alerts immediately.
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class Policy:
@@ -75,7 +83,7 @@ class Policies:
             ),
             maintenance=Policy(
                 name="maintenance",
-                attempts=0 if cfg.max_attempts == 0 else cfg.maintenance_attempts,
+                attempts=cfg.max_attempts if cfg.max_attempts <= 1 else cfg.maintenance_attempts,
                 base_delay=cfg.maintenance_base_delay,
                 max_delay=cfg.maintenance_max_delay,
                 backoff=cfg.backoff_factor,
@@ -135,10 +143,10 @@ async def call[T](
                 attempt + 1,
                 policy.attempts,
             )
-            # Routine short retries that recover on their own should not trigger alert
-            # emails; only escalate to an alert when backing off for a prolonged outage
-            # (>= 60s). Permanent failures after retries are exhausted still alert via
-            # the pipeline's failure reporting.
+            # Routine retries that recover on their own should not trigger alert emails;
+            # only escalate to an alert once a single backoff reaches the 5-minute ceiling
+            # (prolonged outage). Permanent failures after retries are exhausted still
+            # alert via the pipeline's failure reporting.
             report_activity(
                 f"Retry backoff: {what}",
                 wait_seconds=delay,
@@ -146,7 +154,7 @@ async def call[T](
                     f"{what}: {type(exc).__name__}; backing off {delay:.0f}s "
                     f"({attempt + 1}/{policy.attempts})."
                 )
-                if delay >= 60.0
+                if delay >= ALERT_BACKOFF_THRESHOLD
                 else None,
             )
             await sleep(delay)

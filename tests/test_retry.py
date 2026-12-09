@@ -181,6 +181,13 @@ def test_maintenance_is_retried_with_longer_back_off() -> None:
     assert recorded == [5.0, 10.0, 20.0]
 
 
+def test_max_attempts_one_disables_maintenance_retries() -> None:
+    policies = Policies.from_config(
+        RetryConfig(max_attempts=1, maintenance_attempts=8, maintenance_base_delay=15.0)
+    )
+    assert policies.maintenance.attempts == 1
+
+
 def test_long_retry_backoff_escalates_to_alert(monkeypatch: pytest.MonkeyPatch) -> None:
     from unittest.mock import Mock
 
@@ -190,8 +197,8 @@ def test_long_retry_backoff_escalates_to_alert(monkeypatch: pytest.MonkeyPatch) 
     policies = Policies.from_config(
         RetryConfig(
             max_attempts=3,
-            maintenance_attempts=2,
-            maintenance_base_delay=60.0,
+            maintenance_attempts=3,
+            maintenance_base_delay=150.0,
             maintenance_max_delay=300.0,
         )
     )
@@ -202,9 +209,14 @@ def test_long_retry_backoff_escalates_to_alert(monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(SiteUnderMaintenanceError):
         asyncio.run(call("search", operation, policies=policies, sleep=fake_sleep))
 
-    assert recorded == [60.0]
+    assert recorded == [150.0, 300.0]
     activity.assert_any_call(
         "Retry backoff: search",
-        wait_seconds=60.0,
-        issue="search: SiteUnderMaintenanceError; backing off 60s (2/2).",
+        wait_seconds=150.0,
+        issue=None,
+    )
+    activity.assert_any_call(
+        "Retry backoff: search",
+        wait_seconds=300.0,
+        issue="search: SiteUnderMaintenanceError; backing off 300s (3/3).",
     )

@@ -76,6 +76,14 @@ One broken page is a bad page; two in a row mean the site changed, and continuin
 would only produce more copies of the same evidence.
 """
 
+MAX_MAINTENANCE_FAILURES = 3
+"""How many tasks may exhaust maintenance retries in a row before skipping the source.
+
+Each exhausted task already waited through the full exponential maintenance back-off
+(default ~18 minutes), so three in a row mean a prolonged outage — stop burning
+remaining tasks and leave them for the next scheduled cycle.
+"""
+
 MIN_SEARCH_PAGE_TIMEOUT = 300.0
 """Minimum seconds to wait for one search page, including its initial form submission."""
 
@@ -705,6 +713,7 @@ class Runner:
         torrents_bar = progress.add_task(f"{source.name}: torrents", total=budget)
         tasks_bar = progress.add_task(f"{source.name}: tasks", total=len(plans))
         failures_in_a_row = 0
+        maintenance_in_a_row = 0
         run_yields: dict[str, _TaskRun] = {}
         task_results = outcome.task_results
         connected_at = time.monotonic()
@@ -768,6 +777,7 @@ class Runner:
                 except SelectorsBrokenError as exc:
                     outcome.task_status[plan.key] = "failed"
                     failures_in_a_row += 1
+                    maintenance_in_a_row = 0
                     outcome.failures += 1
                     outcome.failure_details.append(
                         f"Search page structure was not recognized: {plan.label}."
@@ -789,25 +799,36 @@ class Runner:
                     continue
                 except SiteUnderMaintenanceError as exc:
                     outcome.task_status[plan.key] = "failed"
+                    maintenance_in_a_row += 1
                     outcome.failures += 1
                     outcome.failure_details.append(
                         "Tracker maintenance or access challenge persisted after retries: "
                         f"{plan.label}."
                     )
                     log.warning(
-                        "{}: {} — the site is under maintenance, gave up after "
-                        "{} retries, moving on to the next task",
+                        "{}: {} — the site is under maintenance, gave up after {} attempt(s)",
                         source.name,
                         describe_task(task),
-                        self.cfg.retry.max_attempts,
+                        self.policies.maintenance.attempts,
                     )
                     await self.recorder.capture(results_page, "maintenance", note=str(exc))
-                    # Maintenance is not a permanent failure, so do not count it
-                    # towards failures_in_a_row — that counter guards against a site
-                    # redesign.
+                    # Maintenance is not a selector failure, so do not count it towards
+                    # failures_in_a_row — that counter guards against a site redesign.
+                    # However, if several consecutive tasks exhaust the full maintenance
+                    # back-off, abort the source cleanly for the next scheduled cycle.
+                    if maintenance_in_a_row >= MAX_MAINTENANCE_FAILURES:
+                        outcome.skipped = "the site remained under maintenance"
+                        log.error(
+                            "{}: {} task(s) exhausted maintenance retries in a row; "
+                            "skipping the rest of this source until the next run",
+                            source.name,
+                            maintenance_in_a_row,
+                        )
+                        break
                     continue
                 except PlaywrightTimeout as exc:
                     outcome.task_status[plan.key] = "failed"
+                    maintenance_in_a_row = 0
                     issues = await self._diagnose(source, results_page)
                     outcome.failures += 1
                     outcome.failure_details.append(
@@ -849,6 +870,7 @@ class Runner:
                     continue
                 else:
                     failures_in_a_row = 0
+                    maintenance_in_a_row = 0
                     if task_torrents:
                         task_results.setdefault(plan.label, []).extend(task_torrents)
                     if outcome.hits > seen_before or outcome.stored > stored_before:

@@ -254,12 +254,14 @@ class RetryConfig(BaseModel):
     backoff_factor: Annotated[float, Field(ge=1, le=10)] = 2.0
     """Multiplicative factor for exponential back-off."""
 
-    maintenance_attempts: Annotated[int, Field(ge=0, le=20)] = 4
+    maintenance_attempts: Annotated[int, Field(ge=0, le=20)] = 8
     """Number of attempts for maintenance, rate-limit, or 5xx gateway errors.
-    Defaults higher than :attr:`max_attempts` so transient Cloudflare 520–526 blips
-    (often 10–30 s) recover cleanly without skipping torrents."""
+    With :attr:`maintenance_base_delay` = 15 s and ``backoff_factor`` = 2.0 (capped at
+    300 s), 8 attempts wait ``15 + 30 + 60 + 120 + 240 + 300 + 300 ≈ 17.75 min``,
+    riding out both transient Cloudflare 520–526 blips and RuTracker's daily ~5–10 min
+    scheduled maintenance without skipping tasks."""
 
-    maintenance_base_delay: Annotated[float, Field(ge=0, le=3600)] = 5.0
+    maintenance_base_delay: Annotated[float, Field(ge=0, le=3600)] = 15.0
     """Seconds before the first retry on maintenance/5xx errors; doubled each attempt."""
 
     maintenance_max_delay: Annotated[float, Field(ge=0, le=86400)] = 300.0

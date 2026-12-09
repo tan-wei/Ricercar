@@ -1403,6 +1403,35 @@ def test_search_failure_policy_stops_only_repeated_structural_failures(
         page.close.assert_awaited_once()
 
 
+def test_three_consecutive_maintenance_failures_skip_remaining_tasks(
+    browser_run: tuple[Runner, ReplaySource, Any, list[Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ricercar.retry import Policies
+    from ricercar.sources.base import SiteUnderMaintenanceError
+
+    runner, source, _, pages = browser_run
+    runner.policies = Policies.from_config(runner.cfg.retry.model_copy(update={"max_attempts": 1}))
+    source.settings.tasks = [SearchTask(text=name, category=1) for name in ("a", "b", "c", "d")]
+    source.settings.random_choice = 4
+    attempted: list[str] = []
+
+    async def search(
+        _page: object, task: SearchTask, **_kwargs: object
+    ) -> AsyncIterator[SearchPage]:
+        attempted.append(task.text)
+        raise SiteUnderMaintenanceError("форум временно отключен")
+        yield SearchPage(hits=[], number=1)  # pragma: no cover
+
+    monkeypatch.setattr(source, "search", search)
+    outcome = asyncio.run(runner.run()).sources[0]
+    assert len(attempted) == 3
+    assert outcome.failures == 3
+    assert outcome.skipped == "the site remained under maintenance"
+    for page in pages:
+        page.close.assert_awaited_once()
+
+
 @pytest.mark.parametrize("recovers", [True, False])
 def test_expired_session_relogs_once_then_recovers_or_aborts(
     browser_run: tuple[Runner, ReplaySource, Any, list[Any]],

@@ -30,6 +30,16 @@ class ProgressSnapshot:
 
 _ACTIVE: ContextVar[ProgressReporter | None] = ContextVar("run_progress", default=None)
 
+RECOVERY_COMPLETIONS = 3
+"""Clean task completions with no new issues required to drop stale queued alerts.
+
+Queued issues always stay in ``_issues`` for the periodic progress report; dropping
+them from ``_pending_alerts`` only avoids firing an urgent alert email 20–30 minutes
+after a brief blip has already self-recovered.
+"""
+
+_LIFECYCLE_ALERT_KEYS = frozenset({"inactive", "recovered"})
+
 
 def report_activity(
     phase: str,
@@ -89,6 +99,7 @@ class ProgressReporter:
         self._seen_issues = 0
         self._issues: list[str] = []
         self._pending_alerts: dict[str, str] = {}
+        self._completed_at_alert_queue: int | None = None
         self._last_alert: float | None = None
         self._observed = self._baseline
         self._wake = asyncio.Event()
@@ -111,10 +122,14 @@ class ProgressReporter:
             _ACTIVE.reset(self._token)
             self._token = None
 
-    def _alert(self, key: str, detail: str) -> None:
+    def _alert(self, key: str, detail: str, *, completed_count: int | None = None) -> None:
         self._issues.append(detail)
         if self.config.alerts_enabled:
             self._pending_alerts[key] = detail
+            if key not in _LIFECYCLE_ALERT_KEYS:
+                self._completed_at_alert_queue = (
+                    len(self._observed.completed) if completed_count is None else completed_count
+                )
             self._wake.set()
 
     def activity(
@@ -147,14 +162,24 @@ class ProgressReporter:
         for key, detail in sent.items():
             if self._pending_alerts.get(key) == detail:
                 del self._pending_alerts[key]
+        if not any(k not in _LIFECYCLE_ALERT_KEYS for k in self._pending_alerts):
+            self._completed_at_alert_queue = None
 
     async def poll(self) -> None:
         """Inspect state once; injected time makes intervals and cooldowns testable."""
         now = self.now()
         state = self.snapshot()
+        completed_now = len(state.completed)
         for issue in state.issues[self._seen_issues :]:
-            self._alert(issue, issue)
+            self._alert(issue, issue, completed_count=completed_now)
         self._seen_issues = len(state.issues)
+        if (
+            self._completed_at_alert_queue is not None
+            and completed_now - self._completed_at_alert_queue >= RECOVERY_COMPLETIONS
+        ):
+            for key in [k for k in self._pending_alerts if k not in _LIFECYCLE_ALERT_KEYS]:
+                del self._pending_alerts[key]
+            self._completed_at_alert_queue = None
         if (state.completed, state.attempted, state.stored) != (
             self._observed.completed,
             self._observed.attempted,

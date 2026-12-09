@@ -116,6 +116,41 @@ def test_exception_alerts_have_global_cooldown_and_batch_new_reasons(reporting: 
     assert notifier.run_alert.call_args.kwargs["alerts"] == ("CF verification", "Timeout")
 
 
+def test_queued_alerts_cleared_after_sustained_recovery(reporting: Any) -> None:
+    reporter, state, notifier = reporting
+    state.snapshot = ProgressSnapshot(issues=("Maintenance on task 1",))
+    asyncio.run(reporter.poll())
+    assert notifier.run_alert.await_count == 1
+
+    # Additional transient errors arrive during cooldown.
+    state.now = 60
+    state.snapshot = replace(
+        state.snapshot,
+        issues=("Maintenance on task 1", "Maintenance on task 2", "Maintenance on task 3"),
+    )
+    asyncio.run(reporter.poll())
+    assert notifier.run_alert.await_count == 1
+
+    # Site recovers and three tasks complete cleanly with no new issues.
+    state.now = 600
+    state.snapshot = replace(state.snapshot, completed=("t4", "t5", "t6"))
+    asyncio.run(reporter.poll())
+
+    # Cooldown expires at 1800s: stale maintenance alerts must not fire a delayed alarm.
+    state.now = 1800
+    asyncio.run(reporter.poll())
+    assert notifier.run_alert.await_count == 1
+
+    # The periodic progress report still includes all issues from that period.
+    state.now = 3600
+    asyncio.run(reporter.poll())
+    assert notifier.run_progress.call_args.kwargs["issues"] == (
+        "Maintenance on task 1",
+        "Maintenance on task 2",
+        "Maintenance on task 3",
+    )
+
+
 def test_distinct_failures_are_included_in_one_alert(reporting: Any) -> None:
     reporter, state, notifier = reporting
     state.snapshot = ProgressSnapshot(issues=("Timeout on Bach", "Missing table on Mozart"))
