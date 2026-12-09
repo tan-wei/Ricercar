@@ -54,6 +54,19 @@ A task can yield dozens of new torrents in one run — enough names to be inform
 but stopping well short of a wall of text.
 """
 
+INSUFFICIENT_TABLE_LIMIT = 20
+"""Maximum rows rendered in the ``Insufficient Observation`` table before summarizing.
+
+Configs with thousands of randomly sampled tasks otherwise drown the finish email in
+thousands of ``not run`` rows.
+"""
+
+QUIET_TABLE_LIMIT = 30
+"""Maximum rows in the standalone zero-download table when task reviews are absent."""
+
+RECOMMENDED_YAML_LIMIT = 5
+"""How many top candidate uploaders to include in the copy-paste YAML snippet."""
+
 
 def _category_name(task: SearchTask, source: str) -> str:
     """The human-readable section name for a task's category, or the id as a fallback."""
@@ -112,21 +125,61 @@ def _display_label(label: str, source: str) -> str:
     )
 
 
+def _yaml_quote(value: str) -> str:
+    """Quote a YAML scalar safely for copy-paste config snippets."""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _suggested_yaml_entries(uploader: DiscoveredUploader) -> list[str]:
+    """Suggest section-scoped entries for 1–2 sections, or global author for 3+."""
+    author = _yaml_quote(uploader.author)
+    if 1 <= len(uploader.sections_seen) <= 2:
+        entries: list[str] = []
+        for section in sorted(uploader.sections_seen):
+            entries.append(f"  - author: {author}\n    category: {section}")
+        return entries
+    return [f"  - author: {author}"]
+
+
+def _is_zero_result_author(task: SearchTask, stat: TaskYield, status: str) -> bool:
+    """An author-only task that completed cleanly yet has never matched any result."""
+    return (
+        status == "completed"
+        and bool(task.author)
+        and not task.text
+        and stat.runs >= 1
+        and stat.hits == 0
+        and stat.last_hit is None
+    )
+
+
 def _task_review(
     source: str,
     reviews: Sequence[tuple[SearchTask, TaskYield, str]],
     candidates: Sequence[DiscoveredUploader],
     days: int,
     runs: int,
+    uncovered_stored_authors: dict[str, list[str]] | None = None,
 ) -> list[str]:
     groups: dict[str, list[str]] = {}
+    zero_result_authors: list[str] = []
+    not_run_count = 0
     for task, stat, status in reviews:
         if status in ("failed", "incomplete", "blocked"):
             group = "Needs Attention"
             reason = "Failed, blocked or incomplete; do not use this run as evidence for removal"
         elif status == "not run":
             group = "Insufficient Observation"
+            not_run_count += 1
             reason = "Not run this cycle; sample successfully before judging"
+        elif _is_zero_result_author(task, stat, status):
+            group = "Consider Removing"
+            reason = (
+                f"0 search results across all configured sections (never matched in "
+                f"{stat.runs} completed run(s)) — author may be misspelled, renamed, "
+                "or have no releases here"
+            )
         elif stat.stale(min_runs=runs, min_days=days):
             group = "Consider Removing"
             reason = f"No search results for at least {days} days; verify filters before removing"
@@ -143,18 +196,27 @@ def _task_review(
         stored = f"{stat.days_without_new()}d ago" if stat.last_stored else "never"
         last_run = stat.last_run or "never"
         label = _describe(task, source).replace("|", "\\|").replace("\n", " ")
-        groups.setdefault(group, []).append(
+        row = (
             f"| {label} | {status} | {stat.age()} | {stat.runs} | {last_run} | {hit} | {stored} | "
             f"{stat.stored} | {reason} |"
         )
-    if not groups and not candidates:
+        if _is_zero_result_author(task, stat, status):
+            zero_result_authors.append(row)
+        else:
+            groups.setdefault(group, []).append(row)
+    if zero_result_authors:
+        groups["Consider Removing"] = zero_result_authors + groups.get("Consider Removing", [])
+
+    if not groups and not candidates and not uncovered_stored_authors:
         return []
     lines = [
         "## Task Adjustment Suggestions\n",
         (
-            f"Observation threshold: {days} days and {runs} successful runs. "
-            "Statistics are lifetime totals per configured task, across its categories; "
-            "result rows may repeat. Suggestions do not change the configuration.\n"
+            f"Observation threshold: {days} days and {runs} successful runs "
+            "(author-only tasks that complete with 0 results across all sections are "
+            "flagged for removal immediately). "
+            "Statistics are lifetime totals per configured task, across its categories. "
+            "Suggestions do not change the configuration.\n"
         ),
     ]
     for group in (
@@ -167,6 +229,23 @@ def _task_review(
         rows = groups.get(group, [])
         if not rows:
             continue
+        if group == "Insufficient Observation" and len(rows) > INSUFFICIENT_TABLE_LIMIT:
+            observing_count = len(rows) - not_run_count
+            parts: list[str] = []
+            if not_run_count:
+                parts.append(f"{not_run_count} not run this cycle")
+            if observing_count:
+                parts.append(
+                    f"{observing_count} still within the {days}-day / {runs}-run observation window"
+                )
+            lines.extend(
+                [
+                    f"### {group} ({len(rows)})\n",
+                    f"{len(rows)} task(s) omitted ({', '.join(parts)}). "
+                    "Run ``ricercar tasks`` to inspect the full list.\n",
+                ]
+            )
+            continue
         lines.extend(
             [
                 f"### {group} ({len(rows)})\n",
@@ -177,10 +256,30 @@ def _task_review(
                 "",
             ]
         )
+
+    if uncovered_stored_authors:
+        lines.append(
+            f"### 🌟 Unmonitored Uploaders Who Contributed New Torrents This Run "
+            f"({len(uncovered_stored_authors)})\n"
+        )
+        lines.append(
+            "These uploaders released new torrents stored in this run and are not yet "
+            "covered by an uploader-only task:\n"
+        )
+        for author, names in sorted(
+            uncovered_stored_authors.items(), key=lambda kv: (-len(kv[1]), kv[0].casefold())
+        ):
+            preview = "; ".join(names[:2])
+            extra = f" (+{len(names) - 2} more)" if len(names) > 2 else ""
+            lines.append(f"- ``{author}`` ({len(names)} stored): {preview}{extra}")
+        lines.append("")
+
     if candidates:
         lines.append(f"### Consider Adding ({len(candidates)})\n")
         lines.append(
-            "Observed uploaders not already covered by uploader-only tasks. Review manually.\n"
+            "Observed uploaders not already covered by uploader-only tasks, ranked by "
+            "stored torrents and unique topics. Dismiss unwanted ones with "
+            '``ricercar tasks --ignore-uploader "<author>"``.\n'
         )
         for uploader in candidates[:20]:
             sections = (
@@ -190,13 +289,48 @@ def _task_review(
                 )
                 or "unknown"
             )
+            metrics: list[str] = []
+            if uploader.stored:
+                metrics.append(f"stored={uploader.stored}")
+            if uploader.unique_topics:
+                metrics.append(f"unique topics={uploader.unique_topics}")
+            else:
+                metrics.append(f"observed result rows={uploader.hits} (not unique torrents)")
+            scope = (
+                f"suggested: category-scoped ({len(uploader.sections_seen)} section(s))"
+                if 1 <= len(uploader.sections_seen) <= 2
+                else "suggested: all sections"
+            )
+            sample = ""
+            if uploader.sample_titles:
+                titles = "; ".join(t[:60] for t in uploader.sample_titles[:2])
+                sample = f"; e.g. {titles}"
             lines.append(
-                f"- {uploader.author}: sections={sections}; "
+                f"- {uploader.author}: {', '.join(metrics)}; sections={sections}; "
                 f"first seen={uploader.first_seen[:10]}; last seen={uploader.last_seen[:10]}; "
-                f"observed result rows={uploader.hits} (not unique torrents)"
+                f"{scope}{sample}"
             )
         if len(candidates) > 20:
             lines.append(f"- ... and {len(candidates) - 20} more candidate(s) omitted")
+        top_for_yaml = [
+            u
+            for u in candidates[:RECOMMENDED_YAML_LIMIT]
+            if u.stored > 0 or u.unique_topics >= 3 or u.hits >= 3
+        ]
+        if top_for_yaml:
+            yaml_lines: list[str] = []
+            for uploader in top_for_yaml:
+                yaml_lines.extend(_suggested_yaml_entries(uploader))
+            lines.extend(
+                [
+                    "",
+                    "Suggested YAML snippet for ``config/config.local.yml``:",
+                    "",
+                    "```yaml",
+                    *yaml_lines,
+                    "```",
+                ]
+            )
         lines.append("")
     return lines
 
@@ -388,6 +522,7 @@ class Notifier:
         task_history: dict[str, TaskYield] | None = None,
         task_reviews: Sequence[tuple[SearchTask, TaskYield, str]] = (),
         candidate_uploaders: Sequence[DiscoveredUploader] = (),
+        uncovered_stored_authors: dict[str, list[str]] | None = None,
         stale_runs: int = 5,
         when: datetime | None = None,
     ) -> bool:
@@ -464,8 +599,8 @@ class Notifier:
                 lines.append(f"- ... and {rest} more uploader(s) omitted")
             lines.append("")
             lines.append(
-                "Run ``ricercar tasks --add-discovered`` to turn them into tasks, "
-                "or ``ricercar tasks --discovered`` to see the full list.\n"
+                "Run ``ricercar tasks --discovered`` to review details, or "
+                '``ricercar tasks --ignore-uploader "<author>"`` to dismiss unwanted ones.\n'
             )
             lines.append("---\n")
 
@@ -495,6 +630,7 @@ class Notifier:
                 candidate_uploaders,
                 stale_days or 60,
                 stale_runs,
+                uncovered_stored_authors=uncovered_stored_authors,
             )
         )
 
@@ -526,8 +662,8 @@ class Notifier:
             lines.extend(task_sections)
             lines.append("")
 
-        # ── 5. Tasks with no download this run (show last_hit age) ──────
-        if task_history and task_results is not None:
+        # ── 5. Tasks with no download this run (only when task_reviews is absent) ──
+        if task_history and task_results is not None and not task_reviews:
             quiet: list[tuple[str, TaskYield]] = []
             for label, ys in sorted(task_history.items()):
                 if label in task_results and not task_results[label]:
@@ -536,13 +672,17 @@ class Notifier:
                 lines.append("### ⏳ Tasks With No Download This Run\n")
                 lines.append("| Task | Last Hit |")
                 lines.append("|------|----------|")
-                for label, ys in quiet:
+                for label, ys in quiet[:QUIET_TABLE_LIMIT]:
                     last = f"{ys.days_without_hit() or 0}d ago" if ys.last_hit else "never"
                     lines.append(f"| {_display_label(label, source)} | {last} |")
+                if len(quiet) > QUIET_TABLE_LIMIT:
+                    lines.append(
+                        f"\n*… and {len(quiet) - QUIET_TABLE_LIMIT} more quiet task(s) omitted*"
+                    )
                 lines.append("")
 
-        # ── 6. Stale tasks ──────────────────────────────────────────────
-        if stale:
+        # ── 6. Stale tasks (only when task_reviews is absent to avoid duplication) ──
+        if stale and not task_reviews:
             stale_shown = ", ".join(_display_label(label, source) for label in stale[:LISTED_DEAD])
             stale_rest = len(stale) - LISTED_DEAD
             stale_more = f" … and {stale_rest} more" if stale_rest > 0 else ""

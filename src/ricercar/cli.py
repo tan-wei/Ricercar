@@ -145,6 +145,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Add every unconfirmed discovered uploader to config.local.yml as a task",
     )
+    tasks.add_argument(
+        "--ignore-uploader",
+        metavar="AUTHOR",
+        help="Dismiss a discovered uploader so it is no longer suggested in emails",
+    )
     # ── `categories` ────────────────────────────────────────────────────
     cat = sub.add_parser(
         "categories",
@@ -196,6 +201,8 @@ def cli(argv: list[str] | None = None) -> None:
         raise SystemExit(_notify_test())
 
     if args.command == "tasks":
+        if args.ignore_uploader:
+            raise SystemExit(_ignore_uploader(settings, args.ignore_uploader))
         if args.discovered:
             raise SystemExit(_show_discovered(settings))
         if args.add_discovered:
@@ -505,19 +512,50 @@ def _show_discovered(settings: Settings) -> int:
     from rich.table import Table
 
     table = Table(title="Discovered uploaders (not yet added as tasks)")
-    for column in ("author", "source", "first seen", "last seen", "sections", "hits"):
+    for column in (
+        "author",
+        "source",
+        "stored",
+        "topics",
+        "hits",
+        "sections",
+        "last seen",
+        "sample title",
+    ):
         table.add_column(column)
     for u in uploaders:
         sections = ", ".join(str(s) for s in u.sections_seen) if u.sections_seen else "—"
+        topics = str(u.unique_topics) if u.unique_topics else "—"
+        sample = u.sample_titles[0][:50] if u.sample_titles else "—"
         table.add_row(
             u.author,
             u.source,
-            u.first_seen[:19],
-            u.last_seen[:19],
-            sections,
+            str(u.stored),
+            topics,
             str(u.hits),
+            sections,
+            u.last_seen[:10],
+            sample,
         )
     CONSOLE.print(table)
+    return 0
+
+
+def _ignore_uploader(settings: Settings, author: str) -> int:
+    """``ricercar tasks --ignore-uploader <AUTHOR>``: dismiss an uploader."""
+    from ricercar.discovery import DiscoveredUploaders
+    from ricercar.progress import CONSOLE
+
+    discovered = DiscoveredUploaders(Path(settings.run.discovered_uploaders_file))
+    matched = False
+    for source_name in settings.sources or ("rutracker",):
+        if discovered.mark_ignored(source_name, author):
+            matched = True
+    if not matched:
+        CONSOLE.print(f"[yellow]Uploader {author!r} was not found in discovered uploaders.[/]")
+        return 1
+    discovered.save()
+    CONSOLE.print(f"[green]Ignored uploader {author!r} — it will no longer be suggested.[/]")
     return 0
 
 

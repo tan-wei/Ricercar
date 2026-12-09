@@ -172,3 +172,53 @@ def test_record_no_section(target: DiscoveredUploaders) -> None:
     u = target.unconfirmed()[0]
     assert u.sections_seen == []
     assert u.hits == 1
+
+
+def test_record_tracks_unique_topics_stored_titles_and_ignored(file: Path) -> None:
+    d = DiscoveredUploaders(file)
+    d.record(
+        "rutracker",
+        "Prolific",
+        section=794,
+        topic="https://rutracker.org/forum/viewtopic.php?t=1001",
+        title="Bach - Mass in B minor",
+        now="2025-01-15T10:00:00",
+    )
+    # Same topic seen again increments hits but does not inflate unique_topics.
+    d.record(
+        "rutracker",
+        "Prolific",
+        section=794,
+        topic="https://rutracker.org/forum/viewtopic.php?t=1001",
+        title="Bach - Mass in B minor",
+        now="2025-01-16T10:00:00",
+    )
+    d.record_stored(
+        "rutracker",
+        "Prolific",
+        section=557,
+        topic="https://rutracker.org/forum/viewtopic.php?t=1002",
+        title="Mozart - Requiem",
+        now="2025-01-17T10:00:00",
+    )
+    d.record(
+        "rutracker",
+        "Noisy",
+        section=794,
+        topic="https://rutracker.org/forum/viewtopic.php?t=2001",
+        title="Random Pop",
+        now="2025-01-17T10:00:00",
+    )
+    assert d.mark_ignored("rutracker", "noisy") is True
+    assert d.mark_ignored("rutracker", "nonexistent") is False
+    d.save()
+
+    reloaded = DiscoveredUploaders(file)
+    unconfirmed = reloaded.unconfirmed("rutracker")
+    assert [u.author for u in unconfirmed] == ["Prolific"]
+    u = unconfirmed[0]
+    assert u.hits == 2
+    assert u.unique_topics == 2
+    assert u.stored == 1
+    assert u.sample_titles == ["Mozart - Requiem", "Bach - Mass in B minor"]
+    assert sorted(u.sections_seen) == [557, 794]

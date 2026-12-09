@@ -293,6 +293,7 @@ class SourceOutcome:
     """Estimated cumulative storage allowance at the last quota check."""
     not_stored_details: list[str] = field(default_factory=list)
     stored_torrents: list[str] = field(default_factory=list)
+    stored_by_author: dict[str, list[str]] = field(default_factory=dict)
     completed_tasks: list[str] = field(default_factory=list)
     new_authors: list[str] = field(default_factory=list)
     """Uploader handles seen for the first time this run."""
@@ -633,6 +634,7 @@ class Runner:
                 task_history=_task_history or None,
                 task_reviews=reviews,
                 candidate_uploaders=self._candidate_uploaders(source),
+                uncovered_stored_authors=self._uncovered_stored_authors(source, outcome),
                 stale_runs=self.cfg.run.stale_task_runs,
             )
         return outcome
@@ -689,6 +691,22 @@ class Runner:
                 continue
             candidates.append(uploader)
         return candidates
+
+    def _uncovered_stored_authors(
+        self, source: Source, outcome: SourceOutcome
+    ) -> dict[str, list[str]]:
+        """Authors who contributed newly stored torrents this run and lack an author task."""
+        if not outcome.stored_by_author:
+            return {}
+        configured = (*source.settings.must_complete_tasks, *source.settings.tasks)
+        covered_authors = {
+            task.author.casefold() for task in configured if task.author and not task.text
+        }
+        return {
+            author: list(names)
+            for author, names in outcome.stored_by_author.items()
+            if author.casefold() not in covered_authors
+        }
 
     async def _drive(
         self,
@@ -1079,6 +1097,8 @@ class Runner:
                                 source.name,
                                 hit.author,
                                 section=cat if isinstance(cat, int) else None,
+                                topic=hit.url,
+                                title=hit.title,
                             )
                         outcome.hits += 1
                         if self.shutdown.requested:
@@ -1113,7 +1133,14 @@ class Runner:
                         description=f"    downloading: {idx}/{len(new_hits)} | {hit.title[:40]}",
                     )
                     await self._pace(source, progress, torrents_bar)
-                    name = await self._download_hit(source, topic_page, hit, outcome)
+                    cat = task.category
+                    name = await self._download_hit(
+                        source,
+                        topic_page,
+                        hit,
+                        outcome,
+                        section=cat if isinstance(cat, int) else None,
+                    )
                     processed += 1
                     if name is not None:
                         stored.append(name)
@@ -1189,6 +1216,8 @@ class Runner:
         topic_page: Page,
         hit: SearchHit,
         outcome: SourceOutcome,
+        *,
+        section: int | None = None,
     ) -> str | None:
         """Fetch, parse and store one torrent. Returns the torrent name when stored.
 
@@ -1281,6 +1310,15 @@ class Runner:
 
         outcome.stored += 1
         outcome.stored_torrents.append(meta.name)
+        if hit.author:
+            outcome.stored_by_author.setdefault(hit.author, []).append(meta.name)
+            self.discovered.record_stored(
+                source.name,
+                hit.author,
+                section=section,
+                topic=hit.url,
+                title=meta.name or hit.title,
+            )
         report_activity("Torrent stored")
         log.info(
             "Stored {!r} — {} bytes, {} file(s), md5 {}",

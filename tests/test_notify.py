@@ -470,3 +470,111 @@ def test_send_returns_false_when_executor_is_shutting_down(
     monkeypatch.setattr("ricercar.notify.asyncio.to_thread", broken_to_thread)
 
     assert asyncio.run(notifier.send("title", "body")) is False
+
+
+def test_zero_result_author_task_is_flagged_for_removal_immediately() -> None:
+    from datetime import date
+
+    notifier = Notifier()
+    sent = _capture_into(notifier)
+    zero_author = TaskYield(key="ghost", first_run=date.today().isoformat(), runs=1, hits=0)
+    failed_author = TaskYield(key="failed", first_run=date.today().isoformat(), runs=1, hits=0)
+    asyncio.run(
+        notifier.run_finished(
+            "rutracker",
+            tasks=2,
+            downloaded=0,
+            stored=0,
+            task_reviews=[
+                (SearchTask(author="GhostAuthor"), zero_author, "completed"),
+                (SearchTask(author="FailedAuthor"), failed_author, "failed"),
+            ],
+            stale_days=60,
+        )
+    )
+    assert "### Consider Removing (1)" in sent["body"]
+    assert "GhostAuthor" in sent["body"]
+    assert "0 search results across all configured sections" in sent["body"]
+    assert "### Needs Attention (1)" in sent["body"]
+    assert "FailedAuthor" in sent["body"]
+
+
+def test_insufficient_observation_is_summarized_when_large() -> None:
+    notifier = Notifier()
+    sent = _capture_into(notifier)
+    reviews = [
+        (SearchTask(author=f"user_{i}"), TaskYield(key=f"u{i}"), "not run") for i in range(25)
+    ]
+    asyncio.run(
+        notifier.run_finished(
+            "rutracker",
+            tasks=1,
+            downloaded=0,
+            stored=0,
+            task_reviews=reviews,
+        )
+    )
+    assert "### Insufficient Observation (25)" in sent["body"]
+    assert "25 task(s) omitted (25 not run this cycle)" in sent["body"]
+    assert "| (no text) [author=user_0]" not in sent["body"]
+
+
+def test_consider_adding_shows_rich_metrics_yaml_and_uncovered_stored_authors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ricercar.discovery import DiscoveredUploader
+
+    settings = Settings(
+        sources={
+            "rutracker": SourceSettings(
+                categories={"Opera_Lossless": 794, "Orchestral_Lossless": 557, "Chants": 1395}
+            )
+        }
+    )
+    monkeypatch.setattr("ricercar.notify.get_settings", lambda: settings)
+    notifier = Notifier()
+    sent = _capture_into(notifier)
+    candidates = [
+        DiscoveredUploader(
+            author="Specialist",
+            source="rutracker",
+            first_seen="2026-11-01",
+            last_seen="2026-12-09",
+            sections_seen=[794],
+            hits=12,
+            topics_seen=["1", "2", "3", "4"],
+            stored=2,
+            sample_titles=["Verdi - Aida (FLAC)"],
+        ),
+        DiscoveredUploader(
+            author="BroadUploader",
+            source="rutracker",
+            first_seen="2026-11-01",
+            last_seen="2026-12-09",
+            sections_seen=[794, 557, 1395],
+            hits=20,
+            topics_seen=["10", "11", "12"],
+            stored=0,
+            sample_titles=["Bach - Complete Cantatas"],
+        ),
+    ]
+    asyncio.run(
+        notifier.run_finished(
+            "rutracker",
+            tasks=1,
+            downloaded=2,
+            stored=2,
+            candidate_uploaders=candidates,
+            uncovered_stored_authors={"Specialist": ["Verdi - Aida", "Puccini - Tosca"]},
+        )
+    )
+    body = sent["body"]
+    assert "Unmonitored Uploaders Who Contributed New Torrents This Run (1)" in body
+    assert "``Specialist`` (2 stored): Verdi - Aida; Puccini - Tosca" in body
+    assert "stored=2, unique topics=4" in body
+    assert "suggested: category-scoped (1 section(s))" in body
+    assert "suggested: all sections" in body
+    assert "e.g. Verdi - Aida (FLAC)" in body
+    assert '  - author: "Specialist"\n    category: 794' in body
+    assert '  - author: "BroadUploader"' in body
+    assert "--ignore-uploader" in body
