@@ -842,12 +842,19 @@ class _Scheduler:
         return 0
 
     def _cycle(self) -> None:
+        from ricercar.browser import ensure_local_cdp_browser
         from ricercar.pipeline import Shutdown
 
         log = get_logger()
         shutdown = Shutdown()
         self._current = shutdown
         try:
+            if not getattr(self._args, "offline", None):
+                seen_urls: set[str] = set()
+                for src in get_settings().sources.values():
+                    if src.connect_url and src.connect_url not in seen_urls:
+                        seen_urls.add(src.connect_url)
+                        ensure_local_cdp_browser(src.connect_url)
             _run_once(self._args, shutdown=shutdown)
         except Exception:  # noqa: BLE001 - a bad run must not stop the schedule
             log.exception("This run failed; the next one will try again")

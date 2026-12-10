@@ -495,3 +495,41 @@ def test_navigation_retries_only_timeouts(failure: str) -> None:
     expected_calls = {"recovers": 3, "timeout": 3, "net-aborted": 2, "http-520": 3, "other": 1}
     assert page.goto.await_count == expected_calls[failure]
     assert sleep.await_count == expected_calls[failure] - 1
+
+
+def test_ensure_local_cdp_browser_noop_when_running(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(browser_module, "_answers", lambda _url: True)
+    popen = Mock()
+    monkeypatch.setattr(browser_module.subprocess, "Popen", popen)
+
+    assert browser_module.ensure_local_cdp_browser(ENDPOINT) is True
+    popen.assert_not_called()
+
+
+def test_ensure_local_cdp_browser_ignores_remote_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(browser_module, "_answers", lambda _url: False)
+    popen = Mock()
+    monkeypatch.setattr(browser_module.subprocess, "Popen", popen)
+
+    assert browser_module.ensure_local_cdp_browser("http://10.0.0.5:9222") is False
+    popen.assert_not_called()
+
+
+def test_ensure_local_cdp_browser_relaunches_and_waits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    answers = Mock(side_effect=[False, False, True])
+    monkeypatch.setattr(browser_module, "_answers", answers)
+    monkeypatch.setattr(browser_module, "_find_chromium_binary", lambda: "/usr/bin/chrome")
+    popen = Mock()
+    monkeypatch.setattr(browser_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(browser_module.time, "sleep", lambda _s: None)
+
+    assert (
+        browser_module.ensure_local_cdp_browser(ENDPOINT, profile_dir=tmp_path, timeout=5) is True
+    )
+    popen.assert_called_once()
+    cmd = popen.call_args.args[0]
+    assert cmd[0] == "/usr/bin/chrome"
+    assert "--remote-debugging-port=9999" in cmd
+    assert any(arg.startswith("--user-data-dir=") for arg in cmd)

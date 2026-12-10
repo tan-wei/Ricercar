@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -186,6 +187,110 @@ def _answers(connect_url: str, *, timeout: float = 1.0) -> bool:
         return False
 
 
+def _find_chromium_binary() -> str | None:
+    """Locate a user-installed Chromium binary (never Playwright's bundled one)."""
+    candidates: list[str] = []
+    if sys.platform == "win32":
+        candidates.extend(["chrome.exe", "msedge.exe", "brave.exe"])
+        for env_var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = os.environ.get(env_var)
+            if base:
+                candidates.append(
+                    str(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe")
+                )
+    elif sys.platform == "darwin":
+        candidates.extend(
+            [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "google-chrome",
+                "chromium",
+            ]
+        )
+    else:
+        candidates.extend(["google-chrome", "chromium", "chromium-browser"])
+
+    for candidate in candidates:
+        if os.path.isabs(candidate):
+            if Path(candidate).is_file():
+                return candidate
+        elif found := shutil.which(candidate):
+            return found
+    return None
+
+
+def ensure_local_cdp_browser(
+    connect_url: str,
+    *,
+    profile_dir: Path | None = None,
+    timeout: float = 10.0,
+) -> bool:
+    """Ensure a local CDP browser is listening on *connect_url*, launching it if down.
+
+    Used by the long-running scheduler so that if Chrome crashes, updates, or is closed
+    between cycles, the next scheduled cycle recovers automatically with the saved
+    profile instead of failing every hour with ``Cannot attach``.  Remote endpoints are
+    never launched locally.
+    """
+    if _answers(connect_url):
+        return True
+
+    parsed = urllib.parse.urlparse(connect_url)
+    if parsed.hostname not in ("localhost", "127.0.0.1"):
+        return False
+
+    port = parsed.port or 9222
+    binary = _find_chromium_binary()
+    if binary is None:
+        get_logger().warning(
+            "CDP browser on {} is not running and no local Chromium binary was found",
+            connect_url,
+        )
+        return False
+
+    profile = (profile_dir or Path("data/browser_profiles/cdp-chrome")).resolve()
+    profile.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        binary,
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile}",
+    ]
+    log = get_logger()
+    log.warning(
+        "CDP browser on {} is not running — relaunching {} (profile {})",
+        connect_url,
+        Path(binary).name,
+        profile,
+    )
+    try:
+        if sys.platform == "win32":
+            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+        else:
+            subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    except OSError as exc:
+        log.warning("Failed to relaunch CDP browser {}: {}", binary, exc)
+        return False
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _answers(connect_url):
+            log.info("CDP browser is ready again on {}", connect_url)
+            return True
+        time.sleep(0.5)
+    log.warning("Relaunched {} did not answer on {} within {:.0f}s", binary, connect_url, timeout)
+    return False
+
+
 async def close_attached(
     connect_url: str,
     *,
@@ -331,6 +436,7 @@ __all__ = [
     "MANUAL_LOGIN_TIMEOUT",
     "BrowserSession",
     "close_attached",
+    "ensure_local_cdp_browser",
     "managed_browser",
     "wait_for_manual_login",
 ]
