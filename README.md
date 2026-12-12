@@ -324,7 +324,7 @@ The CI (`.github/workflows/ci.yml`) runs on push to `main` and on pull requests:
 
 - **`commits`** — enforces Conventional Commits on the pushed commits.
 - **`quality`** — ruff lint, format check, and mypy (strict).
-- **`tests`** — the pytest suite across Ubuntu, Windows and macOS × Python 3.12/3.13/3.14, each measuring coverage, uploading it to Codecov (per-OS/Python flags) and keeping the XML report as a build artifact. The three tests that drive a real browser skip themselves when none is attached, so CI needs no browser and makes no network calls.
+- **`tests`** — the pytest suite across Ubuntu, Windows and macOS × Python 3.12/3.13/3.14/3.15, each measuring coverage, uploading it to Codecov (per-OS/Python flags) and keeping the XML report as a build artifact. The three tests that drive a real browser skip themselves when none is attached, so CI needs no browser and makes no network calls.
 
 ## License
 
