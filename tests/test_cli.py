@@ -40,6 +40,7 @@ run:
     monkeypatch.setattr(cli, "get_settings", lambda: settings)
     monkeypatch.setattr(cli, "configure_logging", Mock())
     monkeypatch.setattr(cli, "_close_browsers", Mock())
+    monkeypatch.setattr("ricercar.browser.ensure_local_cdp_browser", Mock(return_value=True))
     return settings
 
 
