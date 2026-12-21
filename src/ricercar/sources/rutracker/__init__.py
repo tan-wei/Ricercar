@@ -19,7 +19,12 @@ from playwright.async_api import Page
 from ricercar.browser import MANUAL_LOGIN_TIMEOUT
 from ricercar.config import SearchTask, SourceSettings
 from ricercar.models import SearchHit, SearchPage, TopicInfo
-from ricercar.sources.rutracker.diagnose import diagnose, diagnose_results, diagnose_topic
+from ricercar.sources.rutracker.diagnose import (
+    diagnose,
+    diagnose_results,
+    diagnose_topic,
+    suggest_selector_fixes,
+)
 from ricercar.sources.rutracker.search import (
     apply_author_filter,
     iter_result_pages,
@@ -105,6 +110,9 @@ class RutrackerSource:
     def diagnose(self, html: str) -> tuple[str, ...]:
         return diagnose(html, self.selectors)
 
+    def suggest_selector_fixes(self, html: str) -> dict[str, tuple[str, str, str]]:
+        return suggest_selector_fixes(html, self.selectors)
+
     def expand(self, task: SearchTask) -> list[SearchTask]:
         """One search per configured section when the task does not name one.
 
@@ -159,6 +167,7 @@ __all__ = [
     "parse_results",
     "parse_topic",
     "start_search",
+    "suggest_selector_fixes",
     "uploaders",
     "wait_for_results",
 ]

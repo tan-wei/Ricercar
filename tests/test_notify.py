@@ -578,3 +578,32 @@ def test_consider_adding_shows_rich_metrics_yaml_and_uncovered_stored_authors(
     assert '  - author: "Specialist"\n    category: 794' in body
     assert '  - author: "BroadUploader"' in body
     assert "--ignore-uploader" in body
+
+
+def test_selector_structure_change_banner_includes_yaml_and_evidence() -> None:
+    notifier = Notifier()
+    sent = _capture_into(notifier)
+    asyncio.run(
+        notifier.run_finished(
+            "rutracker",
+            tasks=2,
+            downloaded=0,
+            stored=0,
+            failures=2,
+            selector_issues=["no row matches 'a[data-topic_id]'"],
+            selector_suggestions={
+                "result_link": (
+                    "a[data-topic_id]",
+                    "a.newTopicLink",
+                    "Found 12 topic link(s) matching viewtopic.php?t=",
+                )
+            },
+            structure_evidence_dir="data/failures/20261221-130000_selectors",
+        )
+    )
+    body = sent["body"]
+    assert "Site HTML/Selector Structure Changed — Schedule Stopped" in body
+    assert "no row matches 'a[data-topic_id]'" in body
+    assert 'result_link: "a.newTopicLink"' in body
+    assert "config/selectors-rutracker.yml" in body
+    assert "data/failures/20261221-130000_selectors" in body

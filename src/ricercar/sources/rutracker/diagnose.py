@@ -13,6 +13,7 @@ enough to check what a diagnosis would have said.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 
 from bs4 import BeautifulSoup
 
@@ -56,9 +57,16 @@ MAINTENANCE_MARKERS = (
     "профилактические работы",
     "сайт временно недоступен",
     "технические работы",
+    "500 internal server error",
+    "internal server error",
     "502 bad gateway",
     "503 service",
+    "503 service unavailable",
+    "service temporarily unavailable",
     "504 gateway",
+    "429 too many requests",
+    "общая ошибка",
+    "critical error",
     "520: web server",
     "521: web server",
     "522: connection timed out",
@@ -250,6 +258,146 @@ def _looks_like_topic(html: str) -> bool:
     )
 
 
+def _most_common_selector(tags: Sequence[object], tag_name: str, fallback: str) -> str:
+    """Pick the most frequent ``tag.class`` among *tags*, or *fallback*."""
+    from collections import Counter
+
+    classes: Counter[str] = Counter()
+    for tag in tags:
+        raw = getattr(tag, "get", lambda *_a: None)("class")
+        if isinstance(raw, list) and raw:
+            classes[f"{tag_name}.{'.'.join(str(c) for c in raw[:2])}"] += 1
+    if classes:
+        return classes.most_common(1)[0][0]
+    return fallback
+
+
+def suggest_selector_fixes(
+    html: str,
+    selectors: Selectors = DEFAULT_SELECTORS,
+) -> dict[str, tuple[str, str, str]]:
+    """Heuristically suggest replacement selectors when *html* is live but selectors broke.
+
+    Returns ``{selector_field: (current_value, suggested_value, reason)}``.  Only runs
+    when the page is not a Cloudflare challenge, maintenance/5xx error, or login form.
+    """
+    soup = BeautifulSoup(html, "lxml")
+    if _page_level(soup, html, selectors):
+        return {}
+
+    suggestions: dict[str, tuple[str, str, str]] = {}
+    text = soup.get_text(" ", strip=True)
+
+    # 1. Result links (e.g. a[data-topic_id] renamed/removed)
+    topic_anchors = soup.select('a[href*="viewtopic.php?t="]')
+    if not soup.select(selectors.result_link) and topic_anchors:
+        candidate = _most_common_selector(list(topic_anchors), "a", 'a[href*="viewtopic.php?t="]')
+        if candidate != selectors.result_link:
+            suggestions["result_link"] = (
+                selectors.result_link,
+                candidate,
+                f"Found {len(topic_anchors)} topic link(s) matching viewtopic.php?t=",
+            )
+
+    # 2. Uploader cell (e.g. td.u-name-col renamed)
+    if not soup.select(selectors.result_uploader):
+        pid_links = soup.select('a[href*="tracker.php?pid="]')
+        parent_tds = [td for link in pid_links if (td := link.find_parent("td")) is not None]
+        if parent_tds:
+            candidate = _most_common_selector(
+                parent_tds, "td", "td:has(a[href*='tracker.php?pid='])"
+            )
+            if candidate != selectors.result_uploader:
+                suggestions["result_uploader"] = (
+                    selectors.result_uploader,
+                    candidate,
+                    f"Found {len(parent_tds)} uploader cell(s) containing tracker.php?pid=",
+                )
+
+    # 3. Author filter input & submit button on tracker pages
+    is_tracker_page = soup.select_one(_TRACKER_SHELL_SELECTOR) is not None and (
+        "tracker.php" in html.lower()
+        or re.search(selectors.results_count, text) is not None
+        or bool(topic_anchors)
+    )
+    if is_tracker_page:
+        if soup.select_one(selectors.author_filter_field) is None:
+            for inp in soup.select("form input"):
+                name = str(inp.get("name") or "")
+                inp_id = str(inp.get("id") or "")
+                placeholder = str(inp.get("placeholder") or "").lower()
+                if any(
+                    tok in f"{name} {inp_id} {placeholder}".lower()
+                    for tok in ("pn", "author", "uploader", "автор")
+                ):
+                    cand = f'input[name="{name}"]' if name else f"#{inp_id}"
+                    if cand != selectors.author_filter_field:
+                        suggestions["author_filter_field"] = (
+                            selectors.author_filter_field,
+                            cand,
+                            "Found candidate author filter input in search form",
+                        )
+                    break
+
+        if soup.select_one(selectors.author_filter_submit) is None:
+            for btn in soup.select('form input[type="submit"], form button[type="submit"]'):
+                btn_id = str(btn.get("id") or "")
+                cand = (
+                    f"#{btn_id}"
+                    if btn_id
+                    else _most_common_selector([btn], btn.name, 'input[type="submit"]')
+                )
+                if cand != selectors.author_filter_submit:
+                    suggestions["author_filter_submit"] = (
+                        selectors.author_filter_submit,
+                        cand,
+                        "Found submit control inside search form",
+                    )
+                break
+
+        # 4. Pager links
+        pages_match = re.search(selectors.results_pages, text)
+        if pages_match and int(pages_match.group(2)) > 1 and not soup.select(selectors.pager_link):
+            start_links = soup.select('a[href*="start="]')
+            if start_links:
+                cand = _most_common_selector(list(start_links), "a", 'a[href*="start="]')
+                if cand != selectors.pager_link:
+                    suggestions["pager_link"] = (
+                        selectors.pager_link,
+                        cand,
+                        f"Found {len(start_links)} pagination link(s) with start=",
+                    )
+
+        # 5. Category dropdown
+        if not soup.select(selectors.category_list):
+            for sel in soup.select("select"):
+                opts = sel.select('option[value]:not([value="-1"])')
+                sel_id = str(sel.get("id") or "")
+                if len(opts) >= 20 and sel_id:
+                    cand = f'#{sel_id} option[value]:not([value="-1"])'
+                    if cand != selectors.category_list:
+                        suggestions["category_list"] = (
+                            selectors.category_list,
+                            cand,
+                            f"Found <select id={sel_id!r}> with {len(opts)} category options",
+                        )
+                    break
+
+    # 6. Topic download link (e.g. a.dl-link[href*="dl.php"] class changed)
+    if _looks_like_topic(html) and soup.select_one(selectors.download_link) is None:
+        dl_links = soup.select('a[href*="dl.php"]')
+        if dl_links:
+            cand = _most_common_selector(list(dl_links), "a", 'a[href*="dl.php"]')
+            if cand != selectors.download_link:
+                suggestions["download_link"] = (
+                    selectors.download_link,
+                    cand,
+                    f"Found {len(dl_links)} download anchor(s) pointing to dl.php",
+                )
+
+    return suggestions
+
+
 __all__ = [
     "CHALLENGE_HTML_MARKERS",
     "CHALLENGE_MARKERS",
@@ -261,4 +409,5 @@ __all__ = [
     "diagnose_topic",
     "is_cloudflare_challenge",
     "is_maintenance_page",
+    "suggest_selector_fixes",
 ]

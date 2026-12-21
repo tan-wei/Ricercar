@@ -170,6 +170,20 @@ def test_scheduler_cycle_clears_current_run_even_on_error(
     assert not scheduler._stop.is_set()
 
 
+def test_scheduler_stops_immediately_on_structure_changed(
+    cli_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scheduler = cli._Scheduler(cli._build_parser().parse_args([]), cli_settings)
+    monkeypatch.setattr("ricercar.browser.ensure_local_cdp_browser", lambda _u: True)
+    monkeypatch.setattr(cli, "_run_once", lambda *_a, **_kw: cli.STRUCTURE_CHANGED_EXIT_CODE)
+
+    scheduler._cycle()
+
+    assert scheduler._stop.is_set()
+    assert scheduler._exit_code == cli.STRUCTURE_CHANGED_EXIT_CODE
+
+
 @pytest.mark.parametrize("active", [False, True])
 def test_scheduler_first_signal_stops_run_second_leaves_schedule(
     cli_settings: Settings,

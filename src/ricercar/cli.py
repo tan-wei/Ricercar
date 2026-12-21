@@ -28,6 +28,9 @@ if TYPE_CHECKING:
 INTERRUPTED_EXIT_CODE = 130
 """What a clean interrupt reports — the shell's convention for Ctrl-C."""
 
+STRUCTURE_CHANGED_EXIT_CODE = 2
+"""Exit code when a confirmed site structure change stops scheduled runs."""
+
 REVIEW_ROWS = 30
 """How many tasks `ricercar tasks` prints before it says how many it left out.
 
@@ -788,6 +791,12 @@ def _run_once(args: argparse.Namespace, *, shutdown: Any = None) -> int:
         return 1
 
     log.info("{}", outcome.describe())
+    if getattr(outcome, "structure_changed", False):
+        log.error(
+            "Site structure change detected — stopping scheduled runs until selectors "
+            "or categories are updated"
+        )
+        return STRUCTURE_CHANGED_EXIT_CODE
     if outcome.failed:
         return 1
     return INTERRUPTED_EXIT_CODE if outcome.interrupted else 0
@@ -805,6 +814,7 @@ class _Scheduler:
         self._args = args
         self._settings = settings
         self._stop = threading.Event()
+        self._exit_code = 0
         self._current: Any = None
         self._previous: dict[int, Any] = {}
 
@@ -839,7 +849,7 @@ class _Scheduler:
         finally:
             self._restore_handlers()
             scheduler.shutdown(wait=True)
-        return 0
+        return self._exit_code
 
     def _cycle(self) -> None:
         from ricercar.browser import ensure_local_cdp_browser
@@ -855,7 +865,11 @@ class _Scheduler:
                     if src.connect_url and src.connect_url not in seen_urls:
                         seen_urls.add(src.connect_url)
                         ensure_local_cdp_browser(src.connect_url)
-            _run_once(self._args, shutdown=shutdown)
+            code = _run_once(self._args, shutdown=shutdown)
+            if code == STRUCTURE_CHANGED_EXIT_CODE:
+                self._exit_code = STRUCTURE_CHANGED_EXIT_CODE
+                log.error("Stopping scheduler because the site structure changed")
+                self._stop.set()
         except Exception:  # noqa: BLE001 - a bad run must not stop the schedule
             log.exception("This run failed; the next one will try again")
         finally:

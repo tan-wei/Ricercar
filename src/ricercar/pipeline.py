@@ -299,6 +299,14 @@ class SourceOutcome:
     """Uploader handles seen for the first time this run."""
     category_diff: CategoryDiff | None = None
     """Set when the live category list diverges from the bundled snapshot."""
+    structure_changed: bool = False
+    """Set when a confirmed site structure change (categories or selectors) halted the run."""
+    selector_issues: list[str] = field(default_factory=list)
+    """Unique structural selector issues observed when the site stopped matching selectors."""
+    selector_suggestions: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+    """Auto-detected replacement selector candidates: ``{key: (current, suggested, reason)}``."""
+    structure_evidence_dir: str = ""
+    """Path to the saved failure capture directory for a confirmed structure change."""
     failures: int = 0
     """Task-level failures: a search page, session or browser that could not be used.
     A single torrent that could not be stored is reported in ``not_stored_details``
@@ -354,6 +362,11 @@ class RunOutcome:
     def failed(self) -> bool:
         """Whether a source could not be driven at all (as opposed to having nothing to do)."""
         return any(outcome.aborted for outcome in self.sources)
+
+    @property
+    def structure_changed(self) -> bool:
+        """Whether any source halted due to a confirmed site structure change."""
+        return any(outcome.structure_changed for outcome in self.sources)
 
     def describe(self) -> str:
         head = "interrupted, " if self.interrupted else ""
@@ -525,6 +538,7 @@ class Runner:
                     diff = check_categories(live)
                     if diff is not None:
                         outcome.category_diff = diff
+                        outcome.structure_changed = True
                         categories_changed = True
                         log.warning(
                             "{}: category structure changed — skipping search, "
@@ -623,6 +637,9 @@ class Runner:
                 budget=outcome.budget,
                 run_limit=self.limit,
                 category_diff=outcome.category_diff,
+                selector_issues=outcome.selector_issues,
+                selector_suggestions=outcome.selector_suggestions,
+                structure_evidence_dir=outcome.structure_evidence_dir,
                 elapsed=outcome.elapsed,
                 interrupted=self.shutdown.requested,
                 failures=outcome.failures,
@@ -800,7 +817,9 @@ class Runner:
                     outcome.failure_details.append(
                         f"Search page structure was not recognized: {plan.label}."
                     )
-                    await self.recorder.capture(results_page, "selectors", issues=exc.issues)
+                    captured = await self.recorder.capture(
+                        results_page, "selectors", issues=exc.issues
+                    )
                     log.error(
                         "{}: the page does not match the selectors any more — {}",
                         source.name,
@@ -808,6 +827,9 @@ class Runner:
                     )
                     if failures_in_a_row >= MAX_TASK_FAILURES:
                         outcome.skipped = "the site stopped matching the selectors"
+                        await self._record_structure_change(
+                            source, results_page, outcome, exc.issues, captured
+                        )
                         log.error(
                             "{}: {} task(s) failed in a row; skipping the rest of this source",
                             source.name,
@@ -853,9 +875,10 @@ class Runner:
                         f"Search timed out after retries: {plan.label}. "
                         "Check network access, Cloudflare verification and the browser session."
                     )
+                    captured = None
                     try:
                         async with asyncio.timeout(30):
-                            await self.recorder.capture(
+                            captured = await self.recorder.capture(
                                 results_page,
                                 "selectors" if issues else "timeout",
                                 issues=issues,
@@ -877,6 +900,9 @@ class Runner:
                         )
                         if failures_in_a_row >= MAX_TASK_FAILURES:
                             outcome.skipped = "the site stopped matching the selectors"
+                            await self._record_structure_change(
+                                source, results_page, outcome, issues, captured
+                            )
                             break
                     else:
                         failures_in_a_row = 0
@@ -1513,6 +1539,49 @@ class Runner:
             get_logger().debug("Could not read the page for a diagnosis: {}", exc)
             return ()
         return source.diagnose(html)
+
+    async def _record_structure_change(
+        self,
+        source: Source,
+        page: Page,
+        outcome: SourceOutcome,
+        issues: Sequence[str],
+        captured: Any,
+    ) -> None:
+        """Mark *outcome* as structure-changed and probe for candidate selector fixes."""
+        import yaml  # noqa: PLC0415
+
+        outcome.structure_changed = True
+        for issue in issues:
+            if issue not in outcome.selector_issues:
+                outcome.selector_issues.append(issue)
+        directory = getattr(captured, "directory", None)
+        if directory is not None:
+            outcome.structure_evidence_dir = str(directory)
+
+        suggester = getattr(source, "suggest_selector_fixes", None)
+        if not callable(suggester):
+            return
+        try:
+            async with asyncio.timeout(10):
+                html = await page.content()
+        except (PlaywrightError, TimeoutError):
+            return
+        if not isinstance(html, str) or not html:
+            return
+        suggestions = suggester(html)
+        if not isinstance(suggestions, dict) or not suggestions:
+            return
+        outcome.selector_suggestions.update(suggestions)
+        if isinstance(directory, Path) and directory.is_dir():
+            from contextlib import suppress  # noqa: PLC0415
+
+            override_map = {key: suggested for key, (_, suggested, _) in suggestions.items()}
+            with suppress(OSError):
+                (directory / "suggested-selectors.yml").write_text(
+                    yaml.safe_dump(override_map, sort_keys=False, allow_unicode=True),
+                    encoding="utf-8",
+                )
 
 
 def run_sources(*, cfg: Settings | None = None, **kwargs: Any) -> RunOutcome:

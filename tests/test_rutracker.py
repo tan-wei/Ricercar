@@ -887,3 +887,44 @@ def test_ensure_logged_in_raises_maintenance_instead_of_manual_wait_on_520(
         asyncio.run(session_module.ensure_logged_in(page, "tester", "secret", timeout=5))
 
     manual.assert_not_awaited()
+
+
+def test_500_internal_server_error_is_maintenance_not_broken_selectors() -> None:
+    html = (
+        "<html><head><title>500 Internal Server Error</title></head>"
+        "<body><center><h1>500 Internal Server Error</h1></center><hr><center>nginx</center></body>"
+        "</html>"
+    )
+    assert any("under maintenance" in issue for issue in diagnose_results(html))
+    with pytest.raises(SiteUnderMaintenanceError):
+        _raise_if_unusable(html, DEFAULT_SELECTORS)
+
+
+def test_suggest_selector_fixes_proposes_candidates_on_redesigned_page() -> None:
+    from ricercar.sources.rutracker.diagnose import suggest_selector_fixes
+
+    redesigned_results = """
+    <html><body><div id="page_container">
+      <a id="logged-in-username">tester</a>
+      <form action="tracker.php">
+        <input name="author_name" placeholder="Автор" />
+        <button id="search-go-btn" type="submit">Go</button>
+      </form>
+      <p>Результатов поиска: 2</p>
+      <table>
+        <tr>
+          <td><a class="newTopicLink" href="viewtopic.php?t=123">Bach</a></td>
+          <td class="uploaderCell"><a href="tracker.php?pid=9">u1</a></td>
+        </tr>
+      </table>
+    </div></body></html>
+    """
+    suggestions = suggest_selector_fixes(redesigned_results)
+    assert suggestions["result_link"][1] == "a.newTopicLink"
+    assert suggestions["result_uploader"][1] == "td.uploaderCell"
+    assert suggestions["author_filter_field"][1] == 'input[name="author_name"]'
+    assert suggestions["author_filter_submit"][1] == "#search-go-btn"
+
+    # Must not suggest fixes on HTTP 500 or Cloudflare challenge pages.
+    assert suggest_selector_fixes("<html><title>500 Internal Server Error</title></html>") == {}
+    assert suggest_selector_fixes(CHALLENGE_HTML) == {}

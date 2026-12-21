@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 
 import apprise
@@ -511,6 +511,9 @@ class Notifier:
         budget: int | None = None,
         run_limit: int | None = None,
         category_diff: CategoryDiff | None = None,
+        selector_issues: Sequence[str] = (),
+        selector_suggestions: Mapping[str, tuple[str, str, str]] | None = None,
+        structure_evidence_dir: str = "",
         elapsed: float = 0.0,
         interrupted: bool = False,
         failures: int = 0,
@@ -566,11 +569,11 @@ class Notifier:
 
         # ── 1. Category changes banner (top of message, highlighted) ────
         if category_diff and category_diff.has_changes:
-            lines.append("## ⚠️ Forum Section Structure Changed\n")
+            lines.append("## ⚠️ Forum Section Structure Changed — Schedule Stopped\n")
             lines.append(
                 "The live site's category list differs from the bundled snapshot. "
-                "The pipeline skipped the search so you can review the changes before "
-                "continuing.\n"
+                "The pipeline skipped the search and **stopped the schedule** so you can "
+                "review and apply the update before resuming.\n"
             )
             lines.append("| Change | ID | Name |")
             lines.append("|--------|----|------|")
@@ -581,10 +584,63 @@ class Notifier:
             for fid, (old, new) in sorted(category_diff.changed.items()):
                 lines.append(f"| Renamed | {fid} | '{old}' → '{new}' |")
             lines.append("")
+            cfg_src = get_settings().sources.get(source)
+            if cfg_src and cfg_src.categories:
+                affected = [
+                    f"`{name}` ({fid})"
+                    for name, fid in cfg_src.categories.items()
+                    if fid in category_diff.removed or fid in category_diff.changed
+                ]
+                if affected:
+                    lines.append(
+                        "**Affected configured categories in your config**: "
+                        + ", ".join(affected)
+                        + "\n"
+                    )
             lines.append(
                 "Run ``ricercar categories check`` for details, or "
-                "``ricercar categories refresh`` to update the snapshot after reviewing.\n"
+                "``ricercar categories refresh`` to automatically update the snapshot "
+                "after reviewing.\n"
             )
+            lines.append("---\n")
+
+        # ── 1b. HTML/Selector structure change banner ───────────────────
+        if selector_issues or selector_suggestions:
+            lines.append("## 🚨 Site HTML/Selector Structure Changed — Schedule Stopped\n")
+            lines.append(
+                "Consecutive tasks failed with structural selector mismatches. "
+                "Scheduled runs have been **automatically stopped** until selectors are updated.\n"
+            )
+            if selector_issues:
+                lines.append("### Detected Mismatches\n")
+                for issue in selector_issues:
+                    lines.append(f"- {issue}")
+                lines.append("")
+            if selector_suggestions:
+                lines.append("### Suggested Selector Updates\n")
+                lines.append("| Selector Key | Current | Suggested | Reason |")
+                lines.append("|--------------|---------|-----------|--------|")
+                yaml_lines: list[str] = []
+                for key, (current, suggested, reason) in selector_suggestions.items():
+                    lines.append(f"| ``{key}`` | ``{current}`` | ``{suggested}`` | {reason} |")
+                    yaml_lines.append(f"{key}: {_yaml_quote(suggested)}")
+                lines.extend(
+                    [
+                        "",
+                        f"Save as ``config/selectors-{source}.yml`` and point "
+                        f"``sources.{source}.selectors_file`` to it (no code change required):",
+                        "",
+                        "```yaml",
+                        *yaml_lines,
+                        "```",
+                        "",
+                    ]
+                )
+            if structure_evidence_dir:
+                lines.append(
+                    f"Saved HTML/evidence directory: ``{structure_evidence_dir}`` "
+                    "(includes ``suggested-selectors.yml`` when candidates were detected).\n"
+                )
             lines.append("---\n")
 
         # ── 2. New uploaders banner ─────────────────────────────────────
@@ -697,7 +753,11 @@ class Notifier:
             "\n".join(lines),
             notify_type=(
                 apprise.NotifyType.WARNING
-                if interrupted or failures or failure_details
+                if interrupted
+                or failures
+                or failure_details
+                or selector_issues
+                or (category_diff and category_diff.has_changes)
                 else apprise.NotifyType.SUCCESS
             ),
         )
