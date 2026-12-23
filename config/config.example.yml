@@ -94,13 +94,8 @@ sources:
       Classical_Vocal_Choral_HiRes: 1164
       # ── Digitised classical (rips from analog media) ────────────────
       Classic_And_Modern_Digitised: 1660
-      # ── Sheet music & music literature ──────────────────────────────
-      Academic_Music_Scores: 944
-      Music_Literature_Theory: 2074
       # ── Classical painting & art ────────────────────────────────────
       Art_History_Documentary: 2538
-      Art_Studies_Culturology: 1684
-      Drawing_Graphic_Design: 765
     # One entry per search: `text` (keywords), `author` (uploader), `category` (a section
     # id) — and a task that names no category searches every section listed above, which
     # is what the legacy tool did for each of its tasks. Quote the wildcard:

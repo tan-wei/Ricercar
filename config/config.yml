@@ -148,19 +148,9 @@ sources:
       # Classics & classics in modern arrangement (rips)
       Classic_And_Modern_Digitised: 1660
 
-      # ── Sheet music & music literature ──────────────────────────────
-      # Academic music (Sheet music & Media CD)
-      Academic_Music_Scores: 944
-      # Music literature & theory
-      Music_Literature_Theory: 2074
-
       # ── Classical painting & art ────────────────────────────────────
       # [Doc] Art, art history
       Art_History_Documentary: 2538
-      # Art studies, Cultural studies (Humanities)
-      Art_Studies_Culturology: 1684
-      # Drawing, graphic design (Books & magazines)
-      # Drawing_Graphic_Design: 765
     # Optional override of the built-in selectors/URLs/literals, so a site redesign can
     # be patched without touching code. Any subset of the keys in
     # src/ricercar/sources/rutracker/selectors.py is accepted, e.g.:
